@@ -14,22 +14,23 @@
 #include "./Utils.h"
 
 enum class OutPutGroupType {
-    Null = 0,
-    Number = 1,
-    String = 2,
-    Table = 3,
-    KeyNumber = 4,
-    KeyString = 5,
-    Native = 6,
-    NumberOrNull = 7,
-    StringOrNull = 8,
-    TableOrNull = 9,
+    Invalid = 0,  // 未填写，该列不导出
+    Number,
+    String,
+    Table,
+    KeyNumber,
+    KeyString,
+    Native,
+    NumberOrNull,
+    StringOrNull,
+    TableOrNull,
 };
 
 enum class OutPutType {
-    All = 0,
-    Client = 1,
-    Server = 2,
+    Invalid = -1,  // 未填写，该列不导出
+    All = 0,       // cs
+    Client = 1,    // c
+    Server = 2,    // s
 };
 
 class ConfigWriter {
@@ -41,6 +42,8 @@ public:
         const std::vector<std::string>& outputGroup,
         const std::vector<std::string>& outputType);
 
+    inline bool isNone(const std::string& v) const { return v.empty(); };
+    std::string toNumString(const std::string& v, const std::string& field) const;
     void writeLine(const std::vector<std::string>& lineValues);
     // 生成单个lua表的文本，该表不导出时返回空串
     std::string close();
@@ -52,22 +55,32 @@ private:
     bool canCheck(size_t index) const;
     void initHead();
     void checkHead();
-    void checkKey(const std::string& key);
-    void addBreak();
-    std::string getLineBreak() const;
     std::string formatKeyValue(const std::vector<std::string>& lineValues, size_t colIndex) const;
 
     std::string m_tableName;
     OutPutType m_type;
-    std::map<std::string, int> m_indexKey;
     bool m_canOutPutTable;
     std::ostringstream m_fd;
-    int m_breakNum;
 
     std::vector<std::string> m_keyNameList;
     std::vector<std::string> m_descList;
-    std::vector<std::string> m_outputGroup;
-    std::vector<std::string> m_outputType;
+    std::vector<OutPutGroupType> m_outputGroup;
+    std::vector<OutPutType> m_outputType;
+
+    // 多级主键树：每一级主键对应一层 Lua Table。
+    struct KeyNode {
+        std::vector<std::string> order; // 保持首次出现的顺序
+        std::map<std::string, KeyNode> children;
+        std::vector<std::vector<std::string>> rows; // 仅叶子节点使用
+    };
+    struct KeyColumn {
+        size_t index;
+        OutPutGroupType type;
+    };
+    std::vector<KeyColumn> m_keyColumns;
+    KeyNode m_keyRoot;
+    // 无主键时的数组行
+    std::vector<std::vector<std::string>> m_arrayRows;
 };
 
 // 一个lua表的名称与生成内容
@@ -87,14 +100,6 @@ public:
     std::string GetLastError() const { return m_lastError; }
 
 private:
-    bool isNum(const std::string& str) const;
-    std::string toString(const std::string& value) const;
-    std::string toNumString(const std::string& value) const;
-    std::string converInt(const std::string& value) const;
-    bool isNone(const std::string& value) const;
-    double toFloat(const std::string& value) const;
-    double toInt(const std::string& value) const;
-
     std::string getTableName(const std::string& sheetName) const;
     void analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tableName,
         std::vector<LuaTableOutput>& clientTables, std::vector<LuaTableOutput>& serverTables);

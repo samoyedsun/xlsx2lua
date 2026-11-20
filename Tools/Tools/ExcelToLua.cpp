@@ -1,109 +1,126 @@
 #include "ExcelToLua.h"
 #include <sstream>
+#include <algorithm>
 #include <regex>
 #include <filesystem>
 #include <set>
 #include <utility>
 #include <cmath>
+#include <cctype>
 
 namespace fs = std::filesystem;
 
-static std::string cellToString(const OpenXLSX::XLCellValue& cellVal) {
-    if (cellVal.type() == OpenXLSX::XLValueType::Empty) {
-        return "";
-    }
-    switch (cellVal.type()) {
-    case OpenXLSX::XLValueType::Boolean:
-        return cellVal.get<bool>() ? "true" : "false";
-    case OpenXLSX::XLValueType::Integer:
-        return std::to_string(cellVal.get<int64_t>());
-    case OpenXLSX::XLValueType::Float:
-    {
-        double val = cellVal.get<double>();
-        if (std::floor(val) == val) {
-            return std::to_string(static_cast<int64_t>(val));
+// 去掉空白并转小写，方便表头里写成 "Number | Nil" 之类的形式
+static std::string normalizeToken(const std::string& raw) {
+    std::string value;
+    value.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isspace(c)) {
+            continue;
         }
-        std::ostringstream oss;
-        oss << val;
-        return oss.str();
+        value += static_cast<char>(std::tolower(c));
     }
-    case OpenXLSX::XLValueType::String:
-        return cellVal.get<std::string>();
-    default:
+    return value;
+}
+
+static OutPutGroupType parseOutPutGroupType(const std::string& raw, const std::string& tableName) {
+    const std::string value = normalizeToken(raw);
+    if (value.empty()) {
+        return OutPutGroupType::Invalid;
+    }
+
+    if (value == "number") return OutPutGroupType::Number;
+    if (value == "string") return OutPutGroupType::String;
+    if (value == "table") return OutPutGroupType::Table;
+    if (value == "number|key") return OutPutGroupType::KeyNumber;
+    if (value == "string|key") return OutPutGroupType::KeyString;
+    if (value == "number|nil") return OutPutGroupType::NumberOrNull;
+    if (value == "string|nil") return OutPutGroupType::StringOrNull;
+    if (value == "table|nil") return OutPutGroupType::TableOrNull;
+    if (value == "nil") return OutPutGroupType::Native;
+
+    // 兼容旧版数字类型
+    if (value == "0") return OutPutGroupType::Invalid;
+    if (value == "1") return OutPutGroupType::Number;
+    if (value == "2") return OutPutGroupType::String;
+    if (value == "3") return OutPutGroupType::Table;
+    if (value == "4") return OutPutGroupType::KeyNumber;
+    if (value == "5") return OutPutGroupType::KeyString;
+    if (value == "6") return OutPutGroupType::Native;
+    if (value == "7") return OutPutGroupType::NumberOrNull;
+    if (value == "8") return OutPutGroupType::StringOrNull;
+    if (value == "9") return OutPutGroupType::TableOrNull;
+
+    throw std::runtime_error(tableName + " 第2行字段类型无法识别: " + raw +
+        "\n可用值: number, string, table, number|key, string|key, "
+        "number|nil, string|nil, table|nil, nil");
+}
+
+// 返回 false 表示未填写（该列不导出）；无法识别时抛异常
+static bool parseOutPutType(const std::string& raw, const std::string& tableName, OutPutType& out) {
+    const std::string value = normalizeToken(raw);
+    if (value.empty()) {
+        return false;
+    }
+
+    if (value == "cs") { out = OutPutType::All; return true; }
+    if (value == "c") { out = OutPutType::Client; return true; }
+    if (value == "s") { out = OutPutType::Server; return true; }
+
+    // 兼容旧版数字类型
+    if (value == "0") { out = OutPutType::All; return true; }
+    if (value == "1") { out = OutPutType::Client; return true; }
+    if (value == "2") { out = OutPutType::Server; return true; }
+
+    throw std::runtime_error(tableName + " 第3行导出方式无法识别: " + raw +
+        "\n可用值: cs, c, s");
+}
+
+static std::string cellToString(OpenXLSX::XLCellValue cellVal) {
+    // Error 单元格（#N/A、#DIV/0! 等）按空值处理，避免写出非法 Lua
+    if (cellVal.type() == OpenXLSX::XLValueType::Error) {
         return "";
     }
+    return cellVal.getString();
 }
 
 ConfigWriter::ConfigWriter(const std::string& tableName, OutPutType type)
     : m_tableName(tableName)
     , m_type(type)
-    , m_canOutPutTable(true)
-    , m_breakNum(0) {
+    , m_canOutPutTable(true) {
 }
 
 bool ConfigWriter::canCheck(size_t index) const {
     if (index >= m_keyNameList.size() || index >= m_outputType.size() || index >= m_outputGroup.size()) {
         return false;
     }
-    if (m_keyNameList[index].empty() || m_outputType[index].empty() || m_outputGroup[index].empty()) {
+    if (m_keyNameList[index].empty() || m_outputType[index] == OutPutType::Invalid) {
         return false;
     }
-    return true;
+    return m_outputGroup[index] != OutPutGroupType::Invalid;
 }
 
 bool ConfigWriter::canDo(size_t colIndex) const {
-    if (canCheck(colIndex)) {
-        return !m_keyNameList[colIndex].empty() &&
-            (std::stoi(m_outputType[colIndex]) == static_cast<int>(OutPutType::All) ||
-                std::stoi(m_outputType[colIndex]) == static_cast<int>(m_type));
+    if (!canCheck(colIndex)) {
+        return false;
     }
-    return false;
-}
-
-void ConfigWriter::checkKey(const std::string& key) {
-    if (m_indexKey.find(key) != m_indexKey.end()) {
-        throw std::runtime_error("表头重复: " + m_tableName + ", 含有重复的键: " + key);
-    } else {
-        m_indexKey[key] = 1;
-    }
+    return m_outputType[colIndex] == OutPutType::All ||
+        m_outputType[colIndex] == m_type;
 }
 
 void ConfigWriter::checkHead() {
-    int keyColIndex = -1;
-    std::string exceptStr = m_tableName + " 表头异常 请确定:\n第一行应为描述\n第二行应为字段名\n第三行应为导出类型\n第四行应为导出目标";
+    m_keyColumns.clear();
+    m_keyRoot = KeyNode();
+    std::string exceptStr = m_tableName + " 表头异常 请确定:\n第一行应为描述\n第二行应为字段类型\n第三行应为导出方式\n第四行应为字段名";
 
     if (m_keyNameList.empty() || m_descList.empty() || m_outputType.empty() || m_outputGroup.empty()) {
         throw std::runtime_error(exceptStr);
     }
 
     for (size_t index = 0; index < m_outputGroup.size(); ++index) {
-        try {
-            int groupVal = std::stoi(m_outputGroup[index]);
-            if (groupVal == static_cast<int>(OutPutGroupType::KeyNumber) ||
-                groupVal == static_cast<int>(OutPutGroupType::KeyString)) {
-                keyColIndex = static_cast<int>(index);
-            }
-
-            if (canCheck(index)) {
-                if (groupVal < static_cast<int>(OutPutGroupType::Null) ||
-                    groupVal > static_cast<int>(OutPutGroupType::TableOrNull)) {
-                    throw std::runtime_error(exceptStr);
-                }
-            }
-        } catch (...) {
-        }
-    }
-
-    for (size_t index = 0; index < m_outputType.size(); ++index) {
-        try {
-            int typeVal = std::stoi(m_outputType[index]);
-            if (canCheck(index)) {
-                if (typeVal < static_cast<int>(OutPutType::All) ||
-                    typeVal > static_cast<int>(OutPutType::Server)) {
-                    throw std::runtime_error(exceptStr);
-                }
-            }
-        } catch (...) {
+        if (m_outputGroup[index] == OutPutGroupType::KeyNumber ||
+            m_outputGroup[index] == OutPutGroupType::KeyString) {
+            m_keyColumns.push_back({ index, m_outputGroup[index] });
         }
     }
 
@@ -117,8 +134,12 @@ void ConfigWriter::checkHead() {
         }
     }
 
-    if (keyColIndex >= 0 && !canDo(static_cast<size_t>(keyColIndex))) {
-        m_canOutPutTable = false;
+    // 任意一级主键未导出时，整张表都无法形成完整的索引结构。
+    for (const auto& keyColumn : m_keyColumns) {
+        if (!canDo(keyColumn.index)) {
+            m_canOutPutTable = false;
+            break;
+        }
     }
 }
 
@@ -135,7 +156,6 @@ void ConfigWriter::initHead() {
     }
     m_fd << "\n";
     m_fd << "local " + m_tableName + " = {\n";
-    addBreak();
 }
 
 void ConfigWriter::open(const std::vector<std::string>& keyNameList,
@@ -144,22 +164,20 @@ void ConfigWriter::open(const std::vector<std::string>& keyNameList,
     const std::vector<std::string>& outputType) {
     m_keyNameList = keyNameList;
     m_descList = descList;
-    m_outputGroup = outputGroup;
-    m_outputType = outputType;
+    m_outputGroup.clear();
+    m_outputGroup.reserve(outputGroup.size());
+    for (const auto& raw : outputGroup) {
+        m_outputGroup.push_back(parseOutPutGroupType(raw, m_tableName));
+    }
+    m_outputType.clear();
+    m_outputType.reserve(outputType.size());
+    for (const auto& raw : outputType) {
+        OutPutType parsed = OutPutType::Invalid;
+        parseOutPutType(raw, m_tableName, parsed);
+        m_outputType.push_back(parsed);
+    }
     checkHead();
     initHead();
-}
-
-void ConfigWriter::addBreak() {
-    m_breakNum = m_breakNum + 1;
-}
-
-std::string ConfigWriter::getLineBreak() const {
-    std::string breakStr;
-    for (int num = 0; num < m_breakNum; ++num) {
-        breakStr += "\t";
-    }
-    return breakStr;
 }
 
 std::string ConfigWriter::formatKeyValue(const std::vector<std::string>& lineValues, size_t colIndex) const {
@@ -168,66 +186,60 @@ std::string ConfigWriter::formatKeyValue(const std::vector<std::string>& lineVal
     }
     std::string key = m_keyNameList[colIndex];
     std::string value = (colIndex < lineValues.size()) ? lineValues[colIndex] : "";
-    int valueType = 0;
-    try {
-        valueType = std::stoi(m_outputGroup[colIndex]);
-    } catch (...) {
-        return "";
-    }
-
-    auto isNone = [](const std::string& v) {
-        return v.empty();
-    };
-
-    auto toNumString = [](const std::string& v) -> std::string {
-        if (v.empty()) return "0";
-        try {
-            double dval = std::stod(v);
-            if (std::floor(dval) == dval) {
-                return std::to_string(static_cast<int64_t>(dval));
-            }
-            std::ostringstream oss;
-            oss << dval;
-            return oss.str();
-        } catch (...) {
-            return v;
-        }
-    };
+    OutPutGroupType valueType = m_outputGroup[colIndex];
 
     if (isNone(value)) {
-        if (valueType == static_cast<int>(OutPutGroupType::NumberOrNull) ||
-            valueType == static_cast<int>(OutPutGroupType::StringOrNull) ||
-            valueType == static_cast<int>(OutPutGroupType::TableOrNull)) {
+        if (valueType == OutPutGroupType::NumberOrNull ||
+            valueType == OutPutGroupType::StringOrNull ||
+            valueType == OutPutGroupType::TableOrNull) {
             return "";
         }
-        if (valueType == static_cast<int>(OutPutGroupType::Number) ||
-            valueType == static_cast<int>(OutPutGroupType::KeyNumber)) {
+        if (valueType == OutPutGroupType::Number ||
+            valueType == OutPutGroupType::KeyNumber) {
             return key + " = 0,";
         }
-        if (valueType == static_cast<int>(OutPutGroupType::String) ||
-            valueType == static_cast<int>(OutPutGroupType::KeyString)) {
+        if (valueType == OutPutGroupType::String ||
+            valueType == OutPutGroupType::KeyString) {
             return key + " = [[]],";
         }
-        if (valueType == static_cast<int>(OutPutGroupType::Table)) {
+        if (valueType == OutPutGroupType::Table) {
             return key + " = {},";
         }
-        if (valueType == static_cast<int>(OutPutGroupType::Native)) {
-            return ",";
+        if (valueType == OutPutGroupType::Native) {
+            return "";
         }
     }
 
-    if (valueType == static_cast<int>(OutPutGroupType::Number) ||
-        valueType == static_cast<int>(OutPutGroupType::KeyNumber) ||
-        valueType == static_cast<int>(OutPutGroupType::NumberOrNull) ||
-        valueType == static_cast<int>(OutPutGroupType::Native)) {
-        value = toNumString(value);
+    if (valueType == OutPutGroupType::Number ||
+        valueType == OutPutGroupType::KeyNumber ||
+        valueType == OutPutGroupType::NumberOrNull) {
+        value = toNumString(value, key);
         return key + " = " + value + ",";
-    } else if (valueType == static_cast<int>(OutPutGroupType::String) ||
-        valueType == static_cast<int>(OutPutGroupType::KeyString) ||
-        valueType == static_cast<int>(OutPutGroupType::StringOrNull)) {
+    }
+    else if (valueType == OutPutGroupType::String ||
+        valueType == OutPutGroupType::KeyString ||
+        valueType == OutPutGroupType::StringOrNull) {
         return key + " = [[" + value + "]],";
-    } else {
+    }
+    else {
         return key + " = " + value + ",";
+    }
+}
+
+std::string ConfigWriter::toNumString(const std::string& v, const std::string& field) const {
+    if (v.empty()) return "0";
+    try {
+        double dval = std::stod(v);
+        if (std::floor(dval) == dval) {
+            return std::to_string(static_cast<int64_t>(dval));
+        }
+        std::ostringstream oss;
+        oss << dval;
+        return oss.str();
+    }
+    catch (const std::exception& e) {
+        STDERR << "表:" << m_tableName << ",字段:" << field << ",非法:" + std::string(e.what()) << STDEND;
+        return v;
     }
 }
 
@@ -237,75 +249,100 @@ void ConfigWriter::writeLine(const std::vector<std::string>& lineValues) {
     }
 
     std::string firstValue = lineValues.empty() ? "" : lineValues[0];
-    if (firstValue.empty()) {
+    if (m_keyColumns.empty() && firstValue.empty()) {
         return;
     }
 
-    auto isNone = [](const std::string& v) { return v.empty(); };
-
-    auto toNumString = [](const std::string& v) -> std::string {
-        if (v.empty()) return "0";
-        try {
-            double dval = std::stod(v);
-            if (std::floor(dval) == dval) {
-                return std::to_string(static_cast<int64_t>(dval));
-            }
-            std::ostringstream oss;
-            oss << dval;
-            return oss.str();
-        } catch (...) {
-            return v;
-        }
-    };
-
-    int group0 = 0;
-    try {
-        if (!m_outputGroup.empty() && !m_outputGroup[0].empty()) {
-            group0 = std::stoi(m_outputGroup[0]);
-        }
-    } catch (...) {
-        group0 = 0;
-    }
-
-    if (!m_outputGroup.empty() && !m_outputGroup[0].empty()) {
-        if (group0 == static_cast<int>(OutPutGroupType::KeyNumber)) {
-            if (isNone(firstValue)) {
-                return;
-            }
-            checkKey(firstValue);
-            m_fd << getLineBreak() + "[" + toNumString(firstValue) + "] = {\n";
-            addBreak();
-        } else if (group0 == static_cast<int>(OutPutGroupType::KeyString)) {
-            if (isNone(firstValue)) {
-                return;
-            }
-            checkKey(firstValue);
-            m_fd << getLineBreak() + "[\"" + firstValue + "\"] = {\n";
-            addBreak();
-        } else {
-            m_fd << getLineBreak() + "{\n";
-            addBreak();
-        }
-    } else {
-        m_fd << getLineBreak() + "{\n";
-        addBreak();
-    }
-
+    // 先构造本行字段列表。多级主键列只作为索引，不重复写入叶子节点。
+    std::vector<std::string> fields;
+    fields.reserve(m_keyNameList.size());
     for (size_t colIndex = 0; colIndex < m_keyNameList.size(); ++colIndex) {
+        if (std::any_of(m_keyColumns.begin(), m_keyColumns.end(),
+            [colIndex](const KeyColumn& keyColumn) { return keyColumn.index == colIndex; })) {
+            continue;
+        }
         std::string keyValueStr = formatKeyValue(lineValues, colIndex);
         if (!keyValueStr.empty()) {
-            m_fd << getLineBreak() + keyValueStr + "\n";
+            fields.push_back(std::move(keyValueStr));
         }
     }
 
-    m_breakNum = 1;
-    m_fd << getLineBreak() + "},\n";
+    if (!m_keyColumns.empty()) {
+        KeyNode* node = &m_keyRoot;
+        for (const auto& keyColumn : m_keyColumns) {
+            const size_t index = keyColumn.index;
+            const std::string rawValue = index < lineValues.size() ? lineValues[index] : "";
+            if (isNone(rawValue)) {
+                return; // 任意一级主键为空，该行不导出
+            }
+
+            const std::string keyValue = keyColumn.type == OutPutGroupType::KeyNumber
+                ? toNumString(rawValue, "主键") : rawValue;
+            auto it = node->children.find(keyValue);
+            if (it == node->children.end()) {
+                node->order.push_back(keyValue);
+                it = node->children.emplace(keyValue, KeyNode()).first;
+            }
+            node = &it->second;
+        }
+        node->rows.push_back(std::move(fields));
+    }
+    else {
+        m_arrayRows.push_back(std::move(fields));
+    }
+}
+
+static void writeFields(std::ostream& os, const std::vector<std::string>& fields, const char* indent) {
+    for (const auto& f : fields) {
+        os << indent << f << "\n";
+    }
 }
 
 std::string ConfigWriter::close() {
     if (!m_canOutPutTable) {
         return "";
     }
+
+    if (!m_keyColumns.empty()) {
+        // 递归输出每一级主键。level 对应当前正在输出的主键列。
+        std::function<void(const KeyNode&, size_t, const std::string&)> writeNode;
+        writeNode = [&](const KeyNode& node, size_t level, const std::string& indent) {
+            const auto& keyColumn = m_keyColumns[level];
+            for (const auto& keyValue : node.order) {
+                const auto& child = node.children.at(keyValue);
+                std::string keyLiteral = keyColumn.type == OutPutGroupType::KeyNumber
+                    ? "[" + keyValue + "]"
+                    : "[\"" + keyValue + "\"]";
+                m_fd << indent << keyLiteral << " = {\n";
+
+                if (level + 1 < m_keyColumns.size()) {
+                    writeNode(child, level + 1, indent + "\t");
+                }
+                else if (child.rows.size() == 1) {
+                    writeFields(m_fd, child.rows[0], (indent + "\t").c_str());
+                }
+                else {
+                    // 同一组完整主键出现多行时，沿用原来的数组合并行为。
+                    for (const auto& row : child.rows) {
+                        m_fd << indent << "\t{\n";
+                        writeFields(m_fd, row, (indent + "\t\t").c_str());
+                        m_fd << indent << "\t},\n";
+                    }
+                }
+                m_fd << indent << "},\n";
+            }
+        };
+        writeNode(m_keyRoot, 0, "\t");
+    }
+    else {
+        // 无主键：普通数组
+        for (const auto& row : m_arrayRows) {
+            m_fd << "\t{\n";
+            writeFields(m_fd, row, "\t\t");
+            m_fd << "\t},\n";
+        }
+    }
+
     m_fd << "}\n";
     return m_fd.str();
 }
@@ -315,93 +352,6 @@ ExcelToLua::ExcelToLua() {
 
 void ExcelToLua::SetSymbol(bool sendcmd) {
     m_sendCommand = sendcmd;
-}
-
-bool ExcelToLua::isNum(const std::string& str) const {
-    if (str.empty()) return false;
-    try {
-        std::stoi(str);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-std::string ExcelToLua::converInt(const std::string& value) const {
-    if (isNum(value)) {
-        try {
-            double dval = std::stod(value);
-            if (dval == static_cast<int64_t>(dval)) {
-                return std::to_string(static_cast<int64_t>(dval));
-            }
-        } catch (...) {
-        }
-    }
-    return value;
-}
-
-bool ExcelToLua::isNone(const std::string& value) const {
-    return value.empty();
-}
-
-std::string ExcelToLua::toString(const std::string& value) const {
-    if (value.empty()) {
-        return "";
-    }
-    return converInt(value);
-}
-
-double ExcelToLua::toFloat(const std::string& value) const {
-    if (value.empty()) {
-        return 0;
-    }
-    double val = 0;
-    try {
-        val = std::stod(value);
-    } catch (...) {
-        STDERR << "value = " << value << STDEND;
-        return 0;
-    }
-    val = val * 100000 + 0.1;
-    if (val > 0) {
-        val = static_cast<int64_t>(val + 0.1) / 100000.0;
-    }
-    if (val < 0) {
-        val = static_cast<int64_t>(val - 0.1) / 100000.0;
-    }
-    return val;
-}
-
-double ExcelToLua::toInt(const std::string& value) const {
-    if (value.empty()) {
-        return 0;
-    }
-    try {
-        std::stod(value);
-    } catch (...) {
-        STDERR << "value = " << value << STDEND;
-    }
-    double intValue = static_cast<int64_t>(std::stod(value));
-    double floatValue = toFloat(value);
-    if (intValue != floatValue) {
-        return floatValue;
-    }
-    return intValue;
-}
-
-std::string ExcelToLua::toNumString(const std::string& value) const {
-    if (isNone(value)) {
-        return "0";
-    }
-    try {
-        double dval = std::stod(value);
-        double intValue = toInt(value);
-        std::ostringstream oss;
-        oss << intValue;
-        return oss.str();
-    } catch (...) {
-        return converInt(value);
-    }
 }
 
 std::string ExcelToLua::getTableName(const std::string& sheetName) const {
@@ -445,51 +395,43 @@ void ExcelToLua::analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tabl
             auto cell = row.findCell(col);
             if (cell) {
                 values.push_back(cellToString(cell.value()));
-            } else {
+            }
+            else {
                 values.push_back("");
             }
         }
         return values;
-    };
+        };
 
+    // 表头顺序: 第1行描述、第2行字段类型、第3行导出方式、第4行字段名
     std::vector<std::string> descList = getRowValues(1);
-    std::vector<std::string> keyNameList = getRowValues(2);
-    std::vector<std::string> outputGroup = getRowValues(3);
-    std::vector<std::string> outputType = getRowValues(4);
+    std::vector<std::string> outputGroup = getRowValues(2);
+    std::vector<std::string> outputType = getRowValues(3);
+    std::vector<std::string> keyNameList = getRowValues(4);
 
-    auto getGroupNum = [&]() -> int {
-        int num = 0;
-        for (size_t index = 0; index < outputGroup.size(); ++index) {
-            if (!keyNameList[index].empty() && !outputType[index].empty() && !outputGroup[index].empty()) {
-                num++;
-            }
+    size_t totalGroup = 0;
+    size_t clientOnlyGroup = 0;
+    size_t serverOnlyGroup = 0;
+    for (size_t index = 0; index < outputGroup.size(); ++index) {
+        if (keyNameList[index].empty() || outputType[index].empty() || outputGroup[index].empty()) {
+            continue;
         }
-        return num;
-    };
-
-    auto getGroupNumByType = [&](int oType) -> int {
-        int num = 0;
-        for (size_t index = 0; index < outputType.size(); ++index) {
-            try {
-                if (std::stoi(outputType[index]) == oType) {
-                    num++;
-                }
-            } catch (...) {
-            }
+        OutPutType outType = OutPutType::Invalid;
+        if (!parseOutPutType(outputType[index], tableName, outType)) {
+            continue;
         }
-        return num;
-    };
-
-    bool justClient = false;
-    bool justServer = false;
-
-    int totalGroup = getGroupNum();
-    if (getGroupNumByType(static_cast<int>(OutPutType::Client)) == totalGroup) {
-        justClient = true;
+        ++totalGroup;
+        if (outType == OutPutType::Client) {
+            ++clientOnlyGroup;
+        }
+        else if (outType == OutPutType::Server) {
+            ++serverOnlyGroup;
+        }
     }
-    if (getGroupNumByType(static_cast<int>(OutPutType::Server)) == totalGroup) {
-        justServer = true;
-    }
+
+    // 没有可导出的列时不生成任何文件
+    bool justClient = totalGroup == 0 || clientOnlyGroup == totalGroup;
+    bool justServer = totalGroup == 0 || serverOnlyGroup == totalGroup;
 
     // 客户端、服务端共用一次行遍历，避免重复读取以及进度重复上报
     std::vector<std::pair<OutPutType, ConfigWriter>> writers;
@@ -525,7 +467,8 @@ void ExcelToLua::analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tabl
         LuaTableOutput table{ tableName, std::move(text) };
         if (writer.first == OutPutType::Server) {
             serverTables.push_back(std::move(table));
-        } else {
+        }
+        else {
             clientTables.push_back(std::move(table));
         }
     }
@@ -603,8 +546,9 @@ bool ExcelToLua::Convert(const std::string& excelPath, const std::string& output
         }
 
         return true;
-    } catch (const std::exception& e) {
-        m_lastError = "转换失败: " + std::string(e.what());
+    }
+    catch (const std::exception& e) {
+        m_lastError = std::string(e.what());
         return false;
     }
 }
