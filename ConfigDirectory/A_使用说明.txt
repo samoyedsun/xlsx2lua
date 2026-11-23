@@ -1,10 +1,8 @@
 配置格式要求:
 第一行必须是描述行
-第二行必须是字段类型 支持(number,string,table,number|key,string|key,number|nil,string|nil,table|nil,nil)
+第二行必须是字段类型 支持(number,string,table,number|key,string|key,number|nil,string|nil,table|nil,value|nil,nil)
 第三行必须是导出方式 支持(cs,c,s)
 第四行必须是字段名(若不填则当前列都不会导出)
-
-第一列必须是key(number|key 或 string|key)
 
 导出方式:
 cs-导出客户端.服务端配置
@@ -21,4 +19,24 @@ string|key-字符串key(若不填则整行都不导出)
 number|nil-数字(若不填则字段不导出)
 string|nil-字符串(若不填则字段不导出)
 table|nil-表(若不填则字段不导出)
+value|nil-值模式(见下方value|nil说明)
 nil-不识别导出(填什么导出什么 不填则字段不导出)
+
+value|nil说明:
+1.一个表只能有一列value|nil，且必须至少有一列key(number|key或string|key)。
+2.除key列和value|nil列外，不能再配置其他普通导出字段。
+3.支持一级或多级key：最后一级key直接映射到单元格内容，多级key会逐层嵌套，不会额外包一层{}。
+4.单元格内容原样作为Lua表达式导出(不做类型判断)；内容为空则该行不导出，任意一级key为空该行也不导出。
+5.相同的key路径不能重复，否则报错。
+示例(key、type、subType三列key，加一列value):
+key  type  subType  value
+number|key  number|key  number|key  value|nil
+1  1  23  4
+1  1  34  {{name = "文莱1", id=1332}}
+导出结果:
+[1] = {
+	[1] = {
+		[23] = 4,
+		[34] = {{name = "文莱1", id=1332}},
+	},
+}

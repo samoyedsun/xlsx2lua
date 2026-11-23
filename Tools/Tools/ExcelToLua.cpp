@@ -38,6 +38,7 @@ static OutPutGroupType parseOutPutGroupType(const std::string& raw, const std::s
     if (value == "string|nil") return OutPutGroupType::StringOrNull;
     if (value == "table|nil") return OutPutGroupType::TableOrNull;
     if (value == "nil") return OutPutGroupType::Native;
+    if (value == "value|nil") return OutPutGroupType::ValueOrNull;
 
     // 兼容旧版数字类型
     if (value == "0") return OutPutGroupType::Invalid;
@@ -50,10 +51,11 @@ static OutPutGroupType parseOutPutGroupType(const std::string& raw, const std::s
     if (value == "7") return OutPutGroupType::NumberOrNull;
     if (value == "8") return OutPutGroupType::StringOrNull;
     if (value == "9") return OutPutGroupType::TableOrNull;
+    if (value == "10") return OutPutGroupType::ValueOrNull;
 
     throw std::runtime_error(tableName + " 第2行字段类型无法识别: " + raw +
         "\n可用值: number, string, table, number|key, string|key, "
-        "number|nil, string|nil, table|nil, nil");
+        "number|nil, string|nil, table|nil, value|nil, nil");
 }
 
 // 返回 false 表示未填写（该列不导出）；无法识别时抛异常
@@ -110,7 +112,9 @@ bool ConfigWriter::canDo(size_t colIndex) const {
 
 void ConfigWriter::checkHead() {
     m_keyColumns.clear();
+    m_isKeyColumn.assign(m_outputGroup.size(), false);
     m_keyRoot = KeyNode();
+    m_valueColumnIndex = static_cast<size_t>(-1);
     std::string exceptStr = m_tableName + " 表头异常 请确定:\n第一行应为描述\n第二行应为字段类型\n第三行应为导出方式\n第四行应为字段名";
 
     if (m_keyNameList.empty() || m_descList.empty() || m_outputType.empty() || m_outputGroup.empty()) {
@@ -121,6 +125,31 @@ void ConfigWriter::checkHead() {
         if (m_outputGroup[index] == OutPutGroupType::KeyNumber ||
             m_outputGroup[index] == OutPutGroupType::KeyString) {
             m_keyColumns.push_back({ index, m_outputGroup[index] });
+            m_isKeyColumn[index] = true;
+        }
+        else if (m_outputGroup[index] == OutPutGroupType::ValueOrNull) {
+            if (m_valueColumnIndex != static_cast<size_t>(-1)) {
+                throw std::runtime_error(m_tableName + " 只能配置一个 |value 列");
+            }
+            m_valueColumnIndex = index;
+        }
+    }
+
+    // |value 模式允许单级或多级 Key，但必须至少有一个 Key，且不能混用普通字段。
+    if (m_valueColumnIndex != static_cast<size_t>(-1)) {
+        if (m_keyColumns.empty()) {
+            throw std::runtime_error(m_tableName + " 使用 |value 时必须至少配置一个主键列");
+        }
+        for (size_t index = 0; index < m_outputGroup.size(); ++index) {
+            if (m_isKeyColumn[index] || index == m_valueColumnIndex) {
+                continue;
+            }
+            if (canDo(index)) {
+                throw std::runtime_error(m_tableName + " 的 |value 模式不能同时配置普通导出字段: " + m_keyNameList[index]);
+            }
+        }
+        if (!canDo(m_valueColumnIndex)) {
+            m_canOutPutTable = false;
         }
     }
 
@@ -243,58 +272,147 @@ std::string ConfigWriter::toNumString(const std::string& v, const std::string& f
     }
 }
 
+ConfigWriter::KeyNode* ConfigWriter::getOrCreateNode(
+    const std::vector<std::string>& keyValues, bool valueMode, const std::string& fullKey) {
+    KeyNode* node = &m_keyRoot;
+    for (const auto& keyValue : keyValues) {
+        if (valueMode && node->value.has_value()) {
+            throw std::runtime_error(m_tableName + " Key-Value 模式出现冲突的主键路径: " + fullKey);
+        }
+        auto it = node->children.find(keyValue);
+        if (it == node->children.end()) {
+            node->order.push_back(keyValue);
+            it = node->children.emplace(keyValue, KeyNode()).first;
+        }
+        node = &it->second;
+    }
+    return node;
+}
+
 void ConfigWriter::writeLine(const std::vector<std::string>& lineValues) {
     if (!m_canOutPutTable) {
         return;
     }
 
-    std::string firstValue = lineValues.empty() ? "" : lineValues[0];
-    if (m_keyColumns.empty() && firstValue.empty()) {
+    if (m_keyColumns.empty()) {
+        if (lineValues.empty() || lineValues[0].empty()) {
+            return;
+        }
+
+        // 无主键：普通数组
+        std::vector<std::string> fields;
+        fields.reserve(m_keyNameList.size());
+        for (size_t colIndex = 0; colIndex < m_keyNameList.size(); ++colIndex) {
+            std::string field = formatKeyValue(lineValues, colIndex);
+            if (!field.empty()) {
+                fields.push_back(std::move(field));
+            }
+        }
+        m_arrayRows.push_back(std::move(fields));
         return;
     }
 
-    // 先构造本行字段列表。多级主键列只作为索引，不重复写入叶子节点。
+    // 所有主键模式共用同一套路径构建逻辑。
+    std::vector<std::string> keyValues;
+    keyValues.reserve(m_keyColumns.size());
+    std::string fullKey;
+    for (const auto& keyColumn : m_keyColumns) {
+        const std::string rawKey = keyColumn.index < lineValues.size()
+            ? lineValues[keyColumn.index] : "";
+        if (isNone(rawKey)) {
+            return; // 任意一级主键为空，该行不导出
+        }
+
+        const std::string keyValue = keyColumn.type == OutPutGroupType::KeyNumber
+            ? toNumString(rawKey, "主键") : rawKey;
+        keyValues.push_back(keyValue);
+        if (!fullKey.empty()) {
+            fullKey += " -> ";
+        }
+        fullKey += keyValue;
+    }
+
+    const bool valueMode = m_valueColumnIndex != static_cast<size_t>(-1);
+    std::string rawValue;
+    if (valueMode) {
+        rawValue = m_valueColumnIndex < lineValues.size()
+            ? lineValues[m_valueColumnIndex] : "";
+        // value|nil：单元格内容作为 Lua 表达式原样导出；为空则跳过该行。
+        if (isNone(rawValue)) {
+            return;
+        }
+    }
+
+    KeyNode* node = getOrCreateNode(keyValues, valueMode, fullKey);
+    if (valueMode) {
+        // 同一路径不能重复赋值，也不能同时作为其他路径的父节点。
+        if (node->value.has_value() || !node->children.empty()) {
+            throw std::runtime_error(m_tableName + " Key-Value 模式出现重复或冲突的主键路径: " + fullKey);
+        }
+        node->value = std::move(rawValue);
+        return;
+    }
+
+    // 普通字段模式：Key 列只负责索引，不重复写入叶子字段。
     std::vector<std::string> fields;
     fields.reserve(m_keyNameList.size());
     for (size_t colIndex = 0; colIndex < m_keyNameList.size(); ++colIndex) {
-        if (std::any_of(m_keyColumns.begin(), m_keyColumns.end(),
-            [colIndex](const KeyColumn& keyColumn) { return keyColumn.index == colIndex; })) {
+        if (colIndex < m_isKeyColumn.size() && m_isKeyColumn[colIndex]) {
             continue;
         }
-        std::string keyValueStr = formatKeyValue(lineValues, colIndex);
-        if (!keyValueStr.empty()) {
-            fields.push_back(std::move(keyValueStr));
+
+        std::string field = formatKeyValue(lineValues, colIndex);
+        if (!field.empty()) {
+            fields.push_back(std::move(field));
         }
     }
-
-    if (!m_keyColumns.empty()) {
-        KeyNode* node = &m_keyRoot;
-        for (const auto& keyColumn : m_keyColumns) {
-            const size_t index = keyColumn.index;
-            const std::string rawValue = index < lineValues.size() ? lineValues[index] : "";
-            if (isNone(rawValue)) {
-                return; // 任意一级主键为空，该行不导出
-            }
-
-            const std::string keyValue = keyColumn.type == OutPutGroupType::KeyNumber
-                ? toNumString(rawValue, "主键") : rawValue;
-            auto it = node->children.find(keyValue);
-            if (it == node->children.end()) {
-                node->order.push_back(keyValue);
-                it = node->children.emplace(keyValue, KeyNode()).first;
-            }
-            node = &it->second;
-        }
-        node->rows.push_back(std::move(fields));
-    }
-    else {
-        m_arrayRows.push_back(std::move(fields));
-    }
+    node->rows.push_back(std::move(fields));
 }
 
 static void writeFields(std::ostream& os, const std::vector<std::string>& fields, const char* indent) {
     for (const auto& f : fields) {
         os << indent << f << "\n";
+    }
+}
+
+void ConfigWriter::writeNode(const KeyNode& node, size_t level, const std::string& indent) {
+    const bool valueMode = m_valueColumnIndex != static_cast<size_t>(-1);
+    const auto& keyColumn = m_keyColumns[level];
+
+    for (const auto& keyValue : node.order) {
+        const auto& child = node.children.at(keyValue);
+        const std::string keyLiteral = keyColumn.type == OutPutGroupType::KeyNumber
+            ? "[" + keyValue + "]"
+            : "[\"" + keyValue + "\"]";
+
+        if (level + 1 < m_keyColumns.size()) {
+            m_fd << indent << keyLiteral << " = {\n";
+            writeNode(child, level + 1, indent + "\t");
+            m_fd << indent << "},\n";
+            continue;
+        }
+
+        if (valueMode) {
+            if (child.value.has_value()) {
+                // Value 是原始 Lua 表达式，不添加引号或额外 Table。
+                m_fd << indent << keyLiteral << " = " << *child.value << ",\n";
+            }
+            continue;
+        }
+
+        m_fd << indent << keyLiteral << " = {\n";
+        if (child.rows.size() == 1) {
+            writeFields(m_fd, child.rows.front(), (indent + "\t").c_str());
+        }
+        else {
+            // 同一组完整主键出现多行时，沿用原来的数组合并行为。
+            for (const auto& row : child.rows) {
+                m_fd << indent << "\t{\n";
+                writeFields(m_fd, row, (indent + "\t\t").c_str());
+                m_fd << indent << "\t},\n";
+            }
+        }
+        m_fd << indent << "},\n";
     }
 }
 
@@ -304,34 +422,6 @@ std::string ConfigWriter::close() {
     }
 
     if (!m_keyColumns.empty()) {
-        // 递归输出每一级主键。level 对应当前正在输出的主键列。
-        std::function<void(const KeyNode&, size_t, const std::string&)> writeNode;
-        writeNode = [&](const KeyNode& node, size_t level, const std::string& indent) {
-            const auto& keyColumn = m_keyColumns[level];
-            for (const auto& keyValue : node.order) {
-                const auto& child = node.children.at(keyValue);
-                std::string keyLiteral = keyColumn.type == OutPutGroupType::KeyNumber
-                    ? "[" + keyValue + "]"
-                    : "[\"" + keyValue + "\"]";
-                m_fd << indent << keyLiteral << " = {\n";
-
-                if (level + 1 < m_keyColumns.size()) {
-                    writeNode(child, level + 1, indent + "\t");
-                }
-                else if (child.rows.size() == 1) {
-                    writeFields(m_fd, child.rows[0], (indent + "\t").c_str());
-                }
-                else {
-                    // 同一组完整主键出现多行时，沿用原来的数组合并行为。
-                    for (const auto& row : child.rows) {
-                        m_fd << indent << "\t{\n";
-                        writeFields(m_fd, row, (indent + "\t\t").c_str());
-                        m_fd << indent << "\t},\n";
-                    }
-                }
-                m_fd << indent << "},\n";
-            }
-        };
         writeNode(m_keyRoot, 0, "\t");
     }
     else {

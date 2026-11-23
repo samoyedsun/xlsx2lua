@@ -9,7 +9,7 @@
 #include <map>
 #include <string>
 #include <vector>
-#include <functional>
+#include <optional>
 #include <OpenXLSX/OpenXLSX.hpp>
 #include "./Utils.h"
 
@@ -24,6 +24,7 @@ enum class OutPutGroupType {
     NumberOrNull,
     StringOrNull,
     TableOrNull,
+    ValueOrNull,
 };
 
 enum class OutPutType {
@@ -56,7 +57,6 @@ private:
     void initHead();
     void checkHead();
     std::string formatKeyValue(const std::vector<std::string>& lineValues, size_t colIndex) const;
-
     std::string m_tableName;
     OutPutType m_type;
     bool m_canOutPutTable;
@@ -71,14 +71,21 @@ private:
     struct KeyNode {
         std::vector<std::string> order; // 保持首次出现的顺序
         std::map<std::string, KeyNode> children;
-        std::vector<std::vector<std::string>> rows; // 仅叶子节点使用
+        std::vector<std::vector<std::string>> rows; // 普通字段模式下仅叶子节点使用
+        std::optional<std::string> value;      // value|nil 模式下叶子节点的 Lua 表达式
     };
+    KeyNode* getOrCreateNode(const std::vector<std::string>& keyValues, bool valueMode, const std::string& fullKey);
+    void writeNode(const KeyNode& node, size_t level, const std::string& indent);
     struct KeyColumn {
         size_t index;
         OutPutGroupType type;
     };
     std::vector<KeyColumn> m_keyColumns;
+    std::vector<bool> m_isKeyColumn; // 按列缓存主键标记，避免逐行重复查找
     KeyNode m_keyRoot;
+
+    // value|nil 模式：支持单级或多级 Key，最终一级 Key 直接映射到 Lua 值。
+    size_t m_valueColumnIndex = static_cast<size_t>(-1);
     // 无主键时的数组行
     std::vector<std::vector<std::string>> m_arrayRows;
 };
