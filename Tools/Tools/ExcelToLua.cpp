@@ -1,81 +1,45 @@
 #include "ExcelToLua.h"
 #include <sstream>
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <regex>
 #include <filesystem>
+#include <map>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <cmath>
-#include <cctype>
 
 namespace fs = std::filesystem;
 
-// 去掉空白并转小写，方便表头里写成 "Number | Nil" 之类的形式
-static std::string normalizeToken(const std::string& raw) {
-    std::string value;
-    value.reserve(raw.size());
-    for (unsigned char c : raw) {
-        if (std::isspace(c)) {
-            continue;
-        }
-        value += static_cast<char>(std::tolower(c));
-    }
-    return value;
+// 返回 false 表示未填写或无法识别
+static bool parseOutPutGroupType(const std::string& raw, OutPutGroupType& out) {
+    const std::string& value = raw;
+
+    if (value == "number") { out = OutPutGroupType::Number; return true; }
+    if (value == "string") { out = OutPutGroupType::String; return true; }
+    if (value == "table") { out = OutPutGroupType::Table; return true; }
+    if (value == "number|key") { out = OutPutGroupType::KeyNumber; return true; }
+    if (value == "string|key") { out = OutPutGroupType::KeyString; return true; }
+    if (value == "number|nil") { out = OutPutGroupType::NumberOrNull; return true; }
+    if (value == "string|nil") { out = OutPutGroupType::StringOrNull; return true; }
+    if (value == "table|nil") { out = OutPutGroupType::TableOrNull; return true; }
+    if (value == "nil") { out = OutPutGroupType::Native; return true; }
+    if (value == "value|nil") { out = OutPutGroupType::ValueOrNull; return true; }
+
+    return false;
 }
 
-static OutPutGroupType parseOutPutGroupType(const std::string& raw, const std::string& tableName) {
-    const std::string value = normalizeToken(raw);
-    if (value.empty()) {
-        return OutPutGroupType::Invalid;
-    }
-
-    if (value == "number") return OutPutGroupType::Number;
-    if (value == "string") return OutPutGroupType::String;
-    if (value == "table") return OutPutGroupType::Table;
-    if (value == "number|key") return OutPutGroupType::KeyNumber;
-    if (value == "string|key") return OutPutGroupType::KeyString;
-    if (value == "number|nil") return OutPutGroupType::NumberOrNull;
-    if (value == "string|nil") return OutPutGroupType::StringOrNull;
-    if (value == "table|nil") return OutPutGroupType::TableOrNull;
-    if (value == "nil") return OutPutGroupType::Native;
-    if (value == "value|nil") return OutPutGroupType::ValueOrNull;
-
-    // 兼容旧版数字类型
-    if (value == "0") return OutPutGroupType::Invalid;
-    if (value == "1") return OutPutGroupType::Number;
-    if (value == "2") return OutPutGroupType::String;
-    if (value == "3") return OutPutGroupType::Table;
-    if (value == "4") return OutPutGroupType::KeyNumber;
-    if (value == "5") return OutPutGroupType::KeyString;
-    if (value == "6") return OutPutGroupType::Native;
-    if (value == "7") return OutPutGroupType::NumberOrNull;
-    if (value == "8") return OutPutGroupType::StringOrNull;
-    if (value == "9") return OutPutGroupType::TableOrNull;
-    if (value == "10") return OutPutGroupType::ValueOrNull;
-
-    throw std::runtime_error(tableName + " 第2行字段类型无法识别: " + raw +
-        "\n可用值: number, string, table, number|key, string|key, "
-        "number|nil, string|nil, table|nil, value|nil, nil");
-}
-
-// 返回 false 表示未填写（该列不导出）；无法识别时抛异常
-static bool parseOutPutType(const std::string& raw, const std::string& tableName, OutPutType& out) {
-    const std::string value = normalizeToken(raw);
-    if (value.empty()) {
-        return false;
-    }
+// 返回 false 表示未填写或无法识别
+static bool parseOutPutType(const std::string& raw, OutPutType& out) {
+    const std::string& value = raw;
 
     if (value == "cs") { out = OutPutType::All; return true; }
     if (value == "c") { out = OutPutType::Client; return true; }
     if (value == "s") { out = OutPutType::Server; return true; }
 
-    // 兼容旧版数字类型
-    if (value == "0") { out = OutPutType::All; return true; }
-    if (value == "1") { out = OutPutType::Client; return true; }
-    if (value == "2") { out = OutPutType::Server; return true; }
-
-    throw std::runtime_error(tableName + " 第3行导出方式无法识别: " + raw +
-        "\n可用值: cs, c, s");
+    return false;
 }
 
 static std::string cellToString(OpenXLSX::XLCellValue cellVal) {
@@ -86,138 +50,156 @@ static std::string cellToString(OpenXLSX::XLCellValue cellVal) {
     return cellVal.getString();
 }
 
-ConfigWriter::ConfigWriter(const std::string& tableName, OutPutType type)
-    : m_tableName(tableName)
-    , m_type(type)
-    , m_canOutPutTable(true) {
-}
-
-bool ConfigWriter::canCheck(size_t index) const {
-    if (index >= m_keyNameList.size() || index >= m_outputType.size() || index >= m_outputGroup.size()) {
+bool TableSchema::fieldEnabled(size_t index, OutPutType side) const {
+    if (index >= fields.size()) {
         return false;
     }
-    if (m_keyNameList[index].empty() || m_outputType[index] == OutPutType::Invalid) {
-        return false;
-    }
-    return m_outputGroup[index] != OutPutGroupType::Invalid;
+    const FieldSchema& field = fields[index];
+    return field.isConfigured() && field.isExportedTo(side);
 }
 
-bool ConfigWriter::canDo(size_t colIndex) const {
-    if (!canCheck(colIndex)) {
+bool TableSchema::exportsTo(OutPutType side) const {
+    if (fields.empty()) {
         return false;
     }
-    return m_outputType[colIndex] == OutPutType::All ||
-        m_outputType[colIndex] == m_type;
-}
 
-void ConfigWriter::checkHead() {
-    m_keyColumns.clear();
-    m_isKeyColumn.assign(m_outputGroup.size(), false);
-    m_keyRoot = KeyNode();
-    m_valueColumnIndex = static_cast<size_t>(-1);
-    std::string exceptStr = m_tableName + " 表头异常 请确定:\n第一行应为描述\n第二行应为字段类型\n第三行应为导出方式\n第四行应为字段名";
-
-    if (m_keyNameList.empty() || m_descList.empty() || m_outputType.empty() || m_outputGroup.empty()) {
-        throw std::runtime_error(exceptStr);
-    }
-
-    for (size_t index = 0; index < m_outputGroup.size(); ++index) {
-        if (m_outputGroup[index] == OutPutGroupType::KeyNumber ||
-            m_outputGroup[index] == OutPutGroupType::KeyString) {
-            m_keyColumns.push_back({ index, m_outputGroup[index] });
-            m_isKeyColumn[index] = true;
+    // 没有任何一列导出到该端时不生成该端文件
+    bool anyEnabled = false;
+    for (size_t index = 0; index < fields.size(); ++index) {
+        if (fieldEnabled(index, side)) {
+            anyEnabled = true;
+            break;
         }
-        else if (m_outputGroup[index] == OutPutGroupType::ValueOrNull) {
-            if (m_valueColumnIndex != static_cast<size_t>(-1)) {
-                throw std::runtime_error(m_tableName + " 只能配置一个 |value 列");
+    }
+    if (!anyEnabled) {
+        return false;
+    }
+
+    // 任意一级主键未导出时，整张表都无法形成完整的索引结构。
+    for (size_t index : keyColumnIndices) {
+        if (!fieldEnabled(index, side)) {
+            return false;
+        }
+    }
+
+    if (valueColumnIndex.has_value() && !fieldEnabled(*valueColumnIndex, side)) {
+        return false;
+    }
+    return true;
+}
+
+bool TableSchema::parse(const std::vector<std::string>& descRow,
+    const std::vector<std::string>& typeRow,
+    const std::vector<std::string>& sideRow,
+    const std::vector<std::string>& nameRow) {
+    auto hasAnyValue = [](const std::vector<std::string>& row) {
+        return std::any_of(row.begin(), row.end(),
+            [](const std::string& value) { return !value.empty(); });
+    };
+    if (!hasAnyValue(descRow) || !hasAnyValue(typeRow) || !hasAnyValue(sideRow) || !hasAnyValue(nameRow)) {
+        errorMsg = "表头异常 请确定:\n第一行应为描述\n第二行应为字段类型\n第三行应为导出方式\n第四行应为字段名";
+        return false;
+    }
+
+    fields.reserve(nameRow.size());
+    for (size_t index = 0; index < nameRow.size(); ++index) {
+        FieldSchema field;
+        field.name = nameRow[index];
+        field.desc = index < descRow.size() ? descRow[index] : "";
+        const std::string& rawType = index < typeRow.size() ? typeRow[index] : "";
+        const std::string& rawSide = index < sideRow.size() ? sideRow[index] : "";
+        // 未填字段名的列不导出，也无需校验类型和导出方式
+        if (!field.name.empty()) {
+            if (!parseOutPutGroupType(rawType, field.type)) {
+                errorMsg = "第2行字段类型无法识别: " + rawType +
+                    "\n可用值: number, string, table, number|key, string|key, "
+                    "number|nil, string|nil, table|nil, value|nil, nil";
+                return false;
             }
-            m_valueColumnIndex = index;
+            if (!parseOutPutType(rawSide, field.side)) {
+                errorMsg = "第3行导出方式无法识别: " + rawSide +
+                    "\n可用值: cs, c, s";
+                return false;
+            }
+        }
+        fields.push_back(std::move(field));
+    }
+
+    for (size_t index = 0; index < fields.size(); ++index) {
+        const FieldSchema& field = fields[index];
+        if (field.isKey()) {
+            keyColumnIndices.push_back(index);
+        }
+        else if (field.type == OutPutGroupType::ValueOrNull) {
+            if (valueColumnIndex.has_value()) {
+                errorMsg = "只能配置一个 |value 列";
+                return false;
+            }
+            valueColumnIndex = index;
         }
     }
 
     // |value 模式允许单级或多级 Key，但必须至少有一个 Key，且不能混用普通字段。
-    if (m_valueColumnIndex != static_cast<size_t>(-1)) {
-        if (m_keyColumns.empty()) {
-            throw std::runtime_error(m_tableName + " 使用 |value 时必须至少配置一个主键列");
+    if (valueColumnIndex.has_value()) {
+        if (keyColumnIndices.empty()) {
+            errorMsg = "使用 |value 时必须至少配置一个主键列";
+            return false;
         }
-        for (size_t index = 0; index < m_outputGroup.size(); ++index) {
-            if (m_isKeyColumn[index] || index == m_valueColumnIndex) {
+        for (size_t index = 0; index < fields.size(); ++index) {
+            const FieldSchema& field = fields[index];
+            if (field.isKey() || field.type == OutPutGroupType::ValueOrNull) {
                 continue;
             }
-            if (canDo(index)) {
-                throw std::runtime_error(m_tableName + " 的 |value 模式不能同时配置普通导出字段: " + m_keyNameList[index]);
-            }
-        }
-        if (!canDo(m_valueColumnIndex)) {
-            m_canOutPutTable = false;
-        }
-    }
-
-    for (size_t i = 0; i < m_keyNameList.size() - 1; ++i) {
-        for (size_t j = i + 1; j < m_keyNameList.size(); ++j) {
-            if (canCheck(i)) {
-                if (!m_keyNameList[i].empty() && m_keyNameList[i] == m_keyNameList[j]) {
-                    throw std::runtime_error("不能出现重复的导出字段 " + m_keyNameList[i]);
-                }
+            if (field.isConfigured()) {
+                errorMsg = "的 |value 模式不能同时配置普通导出字段: " + field.name;
+                return false;
             }
         }
     }
 
-    // 任意一级主键未导出时，整张表都无法形成完整的索引结构。
-    for (const auto& keyColumn : m_keyColumns) {
-        if (!canDo(keyColumn.index)) {
-            m_canOutPutTable = false;
-            break;
+    std::unordered_set<std::string> seenNames;
+    for (const FieldSchema& field : fields) {
+        if (!field.isConfigured()) {
+            continue;
+        }
+        if (!seenNames.insert(field.name).second) {
+            errorMsg = "不能出现重复的导出字段 " + field.name;
+            return false;
         }
     }
+
+    return true;
 }
 
-void ConfigWriter::initHead() {
-    if (!m_canOutPutTable) {
-        return;
+static std::string toNumString(const std::string& tableName, const std::string& v, const std::string& field) {
+    if (v.empty()) return "0";
+    const char* begin = v.c_str();
+    char* end = nullptr;
+    errno = 0;
+    const double dval = std::strtod(begin, &end);
+    if (end == begin || errno == ERANGE || *end != '\0') { // 整格必须是一个完整数字：无数字、尾部有多余字符、溢出/下溢时回退原值
+        STDERR << "表:" << tableName << ",字段:" << field << ",非法数字:" << v << STDEND;
+        return v;
     }
-
-    m_fd << "-- " + m_tableName + "  ";
-    for (size_t index = 0; index < m_keyNameList.size(); ++index) {
-        if (canDo(index)) {
-            m_fd << " " + m_keyNameList[index] + ":" + m_descList[index] + " ";
-        }
+    if (std::floor(dval) == dval) {
+        return std::to_string(static_cast<int64_t>(dval));
     }
-    m_fd << "\n";
-    m_fd << "local " + m_tableName + " = {\n";
+    std::ostringstream oss;
+    oss << dval;
+    return oss.str();
 }
 
-void ConfigWriter::open(const std::vector<std::string>& keyNameList,
-    const std::vector<std::string>& descList,
-    const std::vector<std::string>& outputGroup,
-    const std::vector<std::string>& outputType) {
-    m_keyNameList = keyNameList;
-    m_descList = descList;
-    m_outputGroup.clear();
-    m_outputGroup.reserve(outputGroup.size());
-    for (const auto& raw : outputGroup) {
-        m_outputGroup.push_back(parseOutPutGroupType(raw, m_tableName));
-    }
-    m_outputType.clear();
-    m_outputType.reserve(outputType.size());
-    for (const auto& raw : outputType) {
-        OutPutType parsed = OutPutType::Invalid;
-        parseOutPutType(raw, m_tableName, parsed);
-        m_outputType.push_back(parsed);
-    }
-    checkHead();
-    initHead();
-}
-
-std::string ConfigWriter::formatKeyValue(const std::vector<std::string>& lineValues, size_t colIndex) const {
-    if (!canDo(colIndex)) {
+static std::string formatField(const TableSchema& schema, OutPutType side,
+    const std::vector<std::string>& lineValues, size_t colIndex) {
+    if (!schema.fieldEnabled(colIndex, side)) {
         return "";
     }
-    std::string key = m_keyNameList[colIndex];
+    const FieldSchema& field = schema.fields[colIndex];
+    const std::string& key = field.name;
     std::string value = (colIndex < lineValues.size()) ? lineValues[colIndex] : "";
-    OutPutGroupType valueType = m_outputGroup[colIndex];
+    const OutPutGroupType valueType = field.type;
 
-    if (isNone(value)) {
+    if (value.empty()) {
         if (valueType == OutPutGroupType::NumberOrNull ||
             valueType == OutPutGroupType::StringOrNull ||
             valueType == OutPutGroupType::TableOrNull) {
@@ -242,7 +224,7 @@ std::string ConfigWriter::formatKeyValue(const std::vector<std::string>& lineVal
     if (valueType == OutPutGroupType::Number ||
         valueType == OutPutGroupType::KeyNumber ||
         valueType == OutPutGroupType::NumberOrNull) {
-        value = toNumString(value, key);
+        value = toNumString(schema.tableName, value, key);
         return key + " = " + value + ",";
     }
     else if (valueType == OutPutGroupType::String ||
@@ -255,29 +237,23 @@ std::string ConfigWriter::formatKeyValue(const std::vector<std::string>& lineVal
     }
 }
 
-std::string ConfigWriter::toNumString(const std::string& v, const std::string& field) const {
-    if (v.empty()) return "0";
-    try {
-        double dval = std::stod(v);
-        if (std::floor(dval) == dval) {
-            return std::to_string(static_cast<int64_t>(dval));
-        }
-        std::ostringstream oss;
-        oss << dval;
-        return oss.str();
-    }
-    catch (const std::exception& e) {
-        STDERR << "表:" << m_tableName << ",字段:" << field << ",非法:" + std::string(e.what()) << STDEND;
-        return v;
-    }
-}
+namespace {
 
-ConfigWriter::KeyNode* ConfigWriter::getOrCreateNode(
-    const std::vector<std::string>& keyValues, bool valueMode, const std::string& fullKey) {
-    KeyNode* node = &m_keyRoot;
+// 多级主键树：每一级主键对应一层 Lua Table。
+struct KeyNode {
+    std::vector<std::string> order; // 保持首次出现的顺序
+    std::map<std::string, KeyNode> children;
+    std::vector<std::vector<std::string>> rows; // 普通字段模式下仅叶子节点使用
+    std::optional<std::string> value;      // value|nil 模式下叶子节点的 Lua 表达式
+};
+
+// checkNode 用于在向下创建层级前校验当前节点，返回 false 表示路径冲突，此时整体返回 nullptr。
+template <typename NodeCheck>
+KeyNode* getOrCreateNode(KeyNode& root, const std::vector<std::string>& keyValues, NodeCheck&& checkNode) {
+    KeyNode* node = &root;
     for (const auto& keyValue : keyValues) {
-        if (valueMode && node->value.has_value()) {
-            throw std::runtime_error(m_tableName + " Key-Value 模式出现冲突的主键路径: " + fullKey);
+        if (!checkNode(*node)) {
+            return nullptr;
         }
         auto it = node->children.find(keyValue);
         if (it == node->children.end()) {
@@ -289,152 +265,180 @@ ConfigWriter::KeyNode* ConfigWriter::getOrCreateNode(
     return node;
 }
 
-void ConfigWriter::writeLine(const std::vector<std::string>& lineValues) {
-    if (!m_canOutPutTable) {
-        return;
-    }
-
-    if (m_keyColumns.empty()) {
-        if (lineValues.empty() || lineValues[0].empty()) {
-            return;
-        }
-
-        // 无主键：普通数组
-        std::vector<std::string> fields;
-        fields.reserve(m_keyNameList.size());
-        for (size_t colIndex = 0; colIndex < m_keyNameList.size(); ++colIndex) {
-            std::string field = formatKeyValue(lineValues, colIndex);
-            if (!field.empty()) {
-                fields.push_back(std::move(field));
-            }
-        }
-        m_arrayRows.push_back(std::move(fields));
-        return;
-    }
-
-    // 所有主键模式共用同一套路径构建逻辑。
-    std::vector<std::string> keyValues;
-    keyValues.reserve(m_keyColumns.size());
-    std::string fullKey;
-    for (const auto& keyColumn : m_keyColumns) {
-        const std::string rawKey = keyColumn.index < lineValues.size()
-            ? lineValues[keyColumn.index] : "";
-        if (isNone(rawKey)) {
-            return; // 任意一级主键为空，该行不导出
-        }
-
-        const std::string keyValue = keyColumn.type == OutPutGroupType::KeyNumber
-            ? toNumString(rawKey, "主键") : rawKey;
-        keyValues.push_back(keyValue);
-        if (!fullKey.empty()) {
-            fullKey += " -> ";
-        }
-        fullKey += keyValue;
-    }
-
-    const bool valueMode = m_valueColumnIndex != static_cast<size_t>(-1);
-    std::string rawValue;
-    if (valueMode) {
-        rawValue = m_valueColumnIndex < lineValues.size()
-            ? lineValues[m_valueColumnIndex] : "";
-        // value|nil：单元格内容作为 Lua 表达式原样导出；为空则跳过该行。
-        if (isNone(rawValue)) {
-            return;
-        }
-    }
-
-    KeyNode* node = getOrCreateNode(keyValues, valueMode, fullKey);
-    if (valueMode) {
-        // 同一路径不能重复赋值，也不能同时作为其他路径的父节点。
-        if (node->value.has_value() || !node->children.empty()) {
-            throw std::runtime_error(m_tableName + " Key-Value 模式出现重复或冲突的主键路径: " + fullKey);
-        }
-        node->value = std::move(rawValue);
-        return;
-    }
-
-    // 普通字段模式：Key 列只负责索引，不重复写入叶子字段。
-    std::vector<std::string> fields;
-    fields.reserve(m_keyNameList.size());
-    for (size_t colIndex = 0; colIndex < m_keyNameList.size(); ++colIndex) {
-        if (colIndex < m_isKeyColumn.size() && m_isKeyColumn[colIndex]) {
-            continue;
-        }
-
-        std::string field = formatKeyValue(lineValues, colIndex);
-        if (!field.empty()) {
-            fields.push_back(std::move(field));
-        }
-    }
-    node->rows.push_back(std::move(fields));
-}
-
-static void writeFields(std::ostream& os, const std::vector<std::string>& fields, const char* indent) {
+void writeFields(std::ostream& os, const std::vector<std::string>& fields, const std::string& indent) {
     for (const auto& f : fields) {
         os << indent << f << "\n";
     }
 }
 
-void ConfigWriter::writeNode(const KeyNode& node, size_t level, const std::string& indent) {
-    const bool valueMode = m_valueColumnIndex != static_cast<size_t>(-1);
-    const auto& keyColumn = m_keyColumns[level];
+void writeNode(std::ostream& os, const TableSchema& schema, const KeyNode& node,
+    size_t level, const std::string& indent) {
+    const bool valueMode = schema.isValueMode();
+    const bool numericKey = schema.fields[schema.keyColumnIndices[level]].isNumericKey();
 
     for (const auto& keyValue : node.order) {
         const auto& child = node.children.at(keyValue);
-        const std::string keyLiteral = keyColumn.type == OutPutGroupType::KeyNumber
+        const std::string keyLiteral = numericKey
             ? "[" + keyValue + "]"
             : "[\"" + keyValue + "\"]";
 
-        if (level + 1 < m_keyColumns.size()) {
-            m_fd << indent << keyLiteral << " = {\n";
-            writeNode(child, level + 1, indent + "\t");
-            m_fd << indent << "},\n";
+        if (level + 1 < schema.keyColumnIndices.size()) {
+            os << indent << keyLiteral << " = {\n";
+            writeNode(os, schema, child, level + 1, indent + "\t");
+            os << indent << "},\n";
             continue;
         }
 
         if (valueMode) {
             if (child.value.has_value()) {
                 // Value 是原始 Lua 表达式，不添加引号或额外 Table。
-                m_fd << indent << keyLiteral << " = " << *child.value << ",\n";
+                os << indent << keyLiteral << " = " << *child.value << ",\n";
             }
             continue;
         }
 
-        m_fd << indent << keyLiteral << " = {\n";
+        os << indent << keyLiteral << " = {\n";
         if (child.rows.size() == 1) {
-            writeFields(m_fd, child.rows.front(), (indent + "\t").c_str());
+            writeFields(os, child.rows.front(), indent + "\t");
         }
         else {
             // 同一组完整主键出现多行时，沿用原来的数组合并行为。
             for (const auto& row : child.rows) {
-                m_fd << indent << "\t{\n";
-                writeFields(m_fd, row, (indent + "\t\t").c_str());
-                m_fd << indent << "\t},\n";
+                os << indent << "\t{\n";
+                writeFields(os, row, indent + "\t\t");
+                os << indent << "\t},\n";
             }
         }
-        m_fd << indent << "},\n";
+        os << indent << "},\n";
     }
 }
 
-std::string ConfigWriter::close() {
-    if (!m_canOutPutTable) {
-        return "";
+} // namespace
+
+void ExcelToLua::writeArrayTable(std::ostream& os, const TableSchema& schema, OutPutType side,
+    const std::vector<std::vector<std::string>>& rows) const {
+    for (const auto& row : rows) {
+        // 无主键表以第一列为准，空行跳过
+        if (row.empty() || row[0].empty()) {
+            continue;
+        }
+
+        std::vector<std::string> fields;
+        fields.reserve(schema.fields.size());
+        for (size_t colIndex = 0; colIndex < schema.fields.size(); ++colIndex) {
+            std::string field = formatField(schema, side, row, colIndex);
+            if (!field.empty()) {
+                fields.push_back(std::move(field));
+            }
+        }
+
+        os << "\t{\n";
+        writeFields(os, fields, "\t\t");
+        os << "\t},\n";
+    }
+}
+
+bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, OutPutType side,
+    const std::vector<std::vector<std::string>>& rows) {
+    const bool valueMode = schema.isValueMode();
+    KeyNode root;
+
+    for (const auto& row : rows) {
+        // 所有主键模式共用同一套路径构建逻辑。
+        std::vector<std::string> keyValues;
+        keyValues.reserve(schema.keyColumnIndices.size());
+        std::string fullKey;
+        bool skipRow = false;
+        for (size_t keyIndex : schema.keyColumnIndices) {
+            const std::string rawKey = keyIndex < row.size() ? row[keyIndex] : "";
+            if (rawKey.empty()) {
+                skipRow = true; // 任意一级主键为空，该行不导出
+                break;
+            }
+
+            const std::string keyValue = schema.fields[keyIndex].isNumericKey()
+                ? toNumString(schema.tableName, rawKey, "主键") : rawKey;
+            keyValues.push_back(keyValue);
+            if (!fullKey.empty()) {
+                fullKey += " -> ";
+            }
+            fullKey += keyValue;
+        }
+        if (skipRow) {
+            continue;
+        }
+
+        if (valueMode) {
+            std::string rawValue = *schema.valueColumnIndex < row.size()
+                ? row[*schema.valueColumnIndex] : "";
+            // value|nil：单元格内容作为 Lua 表达式原样导出；为空则跳过该行。
+            if (rawValue.empty()) {
+                continue;
+            }
+
+            KeyNode* node = getOrCreateNode(root, keyValues, [](const KeyNode& parent) {
+                // Key-Value 模式下父节点不能已经是叶子值。
+                return !parent.value.has_value();
+            });
+            if (node == nullptr) {
+                m_lastError = schema.tableName + " Key-Value 模式出现冲突的主键路径: " + fullKey;
+                return false;
+            }
+            // 同一路径不能重复赋值，也不能同时作为其他路径的父节点。
+            if (node->value.has_value() || !node->children.empty()) {
+                m_lastError = schema.tableName + " Key-Value 模式出现重复或冲突的主键路径: " + fullKey;
+                return false;
+            }
+            node->value = std::move(rawValue);
+            continue;
+        }
+
+        // 普通字段模式：Key 列只负责索引，不重复写入叶子字段。
+        KeyNode* node = getOrCreateNode(root, keyValues, [](const KeyNode&) { return true; });
+        std::vector<std::string> fields;
+        fields.reserve(schema.fields.size());
+        for (size_t colIndex = 0; colIndex < schema.fields.size(); ++colIndex) {
+            if (schema.fields[colIndex].isKey()) {
+                continue;
+            }
+
+            std::string field = formatField(schema, side, row, colIndex);
+            if (!field.empty()) {
+                fields.push_back(std::move(field));
+            }
+        }
+        node->rows.push_back(std::move(fields));
     }
 
-    if (!m_keyColumns.empty()) {
-        writeNode(m_keyRoot, 0, "\t");
+    writeNode(os, schema, root, 0, "\t");
+    return true;
+}
+
+bool ExcelToLua::renderTable(const TableSchema& schema,
+    const std::vector<std::vector<std::string>>& rows,
+    OutPutType side, std::string& text) {
+    std::ostringstream fd;
+    fd << "-- " + schema.tableName + "  ";
+    for (size_t index = 0; index < schema.fields.size(); ++index) {
+        if (schema.fieldEnabled(index, side)) {
+            fd << " " + schema.fields[index].name + ":" + schema.fields[index].desc + " ";
+        }
+    }
+    fd << "\n";
+    fd << "local " + schema.tableName + " = {\n";
+
+    if (schema.keyColumnIndices.empty()) {
+        writeArrayTable(fd, schema, side, rows);
     }
     else {
-        // 无主键：普通数组
-        for (const auto& row : m_arrayRows) {
-            m_fd << "\t{\n";
-            writeFields(m_fd, row, "\t\t");
-            m_fd << "\t},\n";
+        if (!writeKeyedTable(fd, schema, side, rows)) {
+            return false;
         }
     }
 
-    m_fd << "}\n";
-    return m_fd.str();
+    fd << "}\n";
+    text = fd.str();
+    return true;
 }
 
 ExcelToLua::ExcelToLua() {
@@ -467,12 +471,12 @@ static void ensureDir(const std::string& path) {
     }
 }
 
-void ExcelToLua::analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tableName,
+bool ExcelToLua::analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tableName,
     std::vector<LuaTableOutput>& clientTables, std::vector<LuaTableOutput>& serverTables) {
     size_t nrows = ws.rowCount();
     if (nrows <= 4) {
-        STDOUT << "表少于4行无法导出" << STDEND;
-        return;
+        m_lastError = tableName + " 表头不足4行，至少需要描述、字段类型、导出方式、字段名四行";
+        return false;
     }
 
     size_t ncols = ws.columnCount();
@@ -494,77 +498,56 @@ void ExcelToLua::analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tabl
         };
 
     // 表头顺序: 第1行描述、第2行字段类型、第3行导出方式、第4行字段名
-    std::vector<std::string> descList = getRowValues(1);
-    std::vector<std::string> outputGroup = getRowValues(2);
-    std::vector<std::string> outputType = getRowValues(3);
-    std::vector<std::string> keyNameList = getRowValues(4);
-
-    size_t totalGroup = 0;
-    size_t clientOnlyGroup = 0;
-    size_t serverOnlyGroup = 0;
-    for (size_t index = 0; index < outputGroup.size(); ++index) {
-        if (keyNameList[index].empty() || outputType[index].empty() || outputGroup[index].empty()) {
-            continue;
-        }
-        OutPutType outType = OutPutType::Invalid;
-        if (!parseOutPutType(outputType[index], tableName, outType)) {
-            continue;
-        }
-        ++totalGroup;
-        if (outType == OutPutType::Client) {
-            ++clientOnlyGroup;
-        }
-        else if (outType == OutPutType::Server) {
-            ++serverOnlyGroup;
-        }
+    TableSchema schema;
+    schema.tableName = tableName;
+    if (!schema.parse(getRowValues(1), getRowValues(2), getRowValues(3), getRowValues(4))) {
+        m_lastError = tableName + " " + schema.errorMsg;
+        return false;
     }
 
-    // 没有可导出的列时不生成任何文件
-    bool justClient = totalGroup == 0 || clientOnlyGroup == totalGroup;
-    bool justServer = totalGroup == 0 || serverOnlyGroup == totalGroup;
-
-    // 客户端、服务端共用一次行遍历，避免重复读取以及进度重复上报
-    std::vector<std::pair<OutPutType, ConfigWriter>> writers;
-    writers.reserve(2);
-    if (!justServer) {
-        writers.emplace_back(OutPutType::Client, ConfigWriter(tableName, OutPutType::Client));
-    }
-    if (!justClient) {
-        writers.emplace_back(OutPutType::Server, ConfigWriter(tableName, OutPutType::Server));
+    // 两端都不需要时不读取数据行
+    const bool needClient = schema.exportsTo(OutPutType::Client);
+    const bool needServer = schema.exportsTo(OutPutType::Server);
+    if (!needClient && !needServer) {
+        m_lastError = tableName + " 没有任何字段导出到客户端或服务器";
+        return false;
     }
 
-    for (auto& writer : writers) {
-        writer.second.open(keyNameList, descList, outputGroup, outputType);
-    }
-
+    // 原始行只读一份，按端渲染时复用
+    std::vector<std::vector<std::string>> rows;
+    rows.reserve(nrows - 4);
     for (size_t rowIndex = 5; rowIndex <= nrows; ++rowIndex) {
-        std::vector<std::string> lineValues = getRowValues(rowIndex);
-        for (auto& writer : writers) {
-            writer.second.writeLine(lineValues);
-        }
+        rows.push_back(getRowValues(rowIndex));
 
         if (m_sendCommand) {
             STDCMD << "@progress(" << rowIndex << "," << nrows << ")" << STDEND;
         }
     }
 
-    for (auto& writer : writers) {
-        std::string text = writer.second.close();
-        if (text.empty()) {
-            continue;
+    auto emit = [&](OutPutType side, std::vector<LuaTableOutput>& tables) {
+        if (schema.exportsTo(side)) {
+            std::string text;
+            if (!renderTable(schema, rows, side, text)) {
+                return false;
+            }
+            tables.push_back(LuaTableOutput{ tableName, std::move(text) });
         }
-
-        LuaTableOutput table{ tableName, std::move(text) };
-        if (writer.first == OutPutType::Server) {
-            serverTables.push_back(std::move(table));
-        }
-        else {
-            clientTables.push_back(std::move(table));
+        return true;
+    };
+    if (needClient) {
+        if (!emit(OutPutType::Client, clientTables)) {
+            return false;
         }
     }
+    if (needServer) {
+        if (!emit(OutPutType::Server, serverTables)) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static void writeLuaTables(const std::string& filePath, const std::vector<LuaTableOutput>& tables) {
+static bool writeLuaTables(const std::string& filePath, const std::vector<LuaTableOutput>& tables) {
     std::string text;
     for (const auto& table : tables) {
         text += table.text;
@@ -581,8 +564,9 @@ static void writeLuaTables(const std::string& filePath, const std::vector<LuaTab
     std::string gbkText = Utf8ToGbk(text);
     std::vector<uint8_t> data(gbkText.begin(), gbkText.end());
     if (!WriteFile(filePath, data)) {
-        throw std::runtime_error("无法打开文件: " + filePath);
+        return false;
     }
+    return true;
 }
 
 bool ExcelToLua::Convert(const std::string& excelPath, const std::string& outputPath) {
@@ -593,14 +577,6 @@ bool ExcelToLua::Convert(const std::string& excelPath, const std::string& output
     try {
         STDOUT << "打开配置表:" << excelPath << STDEND;
 
-        std::string basePath = outputPath.empty() ? "." : outputPath;
-        std::string clientPath = basePath + "/client";
-        std::string serverPath = basePath + "/server";
-
-        ensureDir(basePath);
-        ensureDir(clientPath);
-        ensureDir(serverPath);
-
         OpenXLSX::XLDocument doc(excelPath);
         auto workbook = doc.workbook();
         auto sheetNames = workbook.sheetNames();
@@ -609,7 +585,8 @@ bool ExcelToLua::Convert(const std::string& excelPath, const std::string& output
         std::string excelName = GetFilenameWithoutExt(excelPath);
         std::string luaFileName = getTableName(excelName);
         if (luaFileName.empty()) {
-            luaFileName = excelName;
+            m_lastError = "Excel文件名缺少括号标注的lua文件名: " + excelName;
+            return false;
         }
         std::vector<LuaTableOutput> clientTables;
         std::vector<LuaTableOutput> serverTables;
@@ -621,18 +598,34 @@ bool ExcelToLua::Convert(const std::string& excelPath, const std::string& output
                 continue;
             }
             if (!tableNames.insert(tableName).second) {
-                throw std::runtime_error("表名重复: 同一Excel中出现了多个 " + tableName + " 表");
+                m_lastError = "表名重复: 同一Excel中出现了多个 " + tableName + " 表";
+                return false;
             }
 
             auto ws = workbook.worksheet(sheetName);
-            analyzeExcel(ws, tableName, clientTables, serverTables);
+            if (!analyzeExcel(ws, tableName, clientTables, serverTables)) {
+                return false;
+            }
         }
 
+        std::string basePath = outputPath.empty() ? "." : outputPath;
+        ensureDir(basePath);
+        
         if (!clientTables.empty()) {
-            writeLuaTables(clientPath + "/" + luaFileName + ".lua", clientTables);
+            std::string clientPath = basePath + "/client";
+            ensureDir(clientPath);
+            if (!writeLuaTables(clientPath + "/" + luaFileName + ".lua", clientTables)) {
+                m_lastError = "无法打开文件: " + clientPath + "/" + luaFileName + ".lua";
+                return false;
+            }
         }
         if (!serverTables.empty()) {
-            writeLuaTables(serverPath + "/" + luaFileName + ".lua", serverTables);
+            std::string serverPath = basePath + "/server";
+            ensureDir(serverPath);
+            if (!writeLuaTables(serverPath + "/" + luaFileName + ".lua", serverTables)) {
+                m_lastError = "无法打开文件: " + serverPath + "/" + luaFileName + ".lua";
+                return false;
+            }
         }
 
         return true;

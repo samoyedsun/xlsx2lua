@@ -5,8 +5,6 @@
 
 #include <iostream>
 #include <fstream>
-#include <sstream>
-#include <map>
 #include <string>
 #include <vector>
 #include <optional>
@@ -34,60 +32,45 @@ enum class OutPutType {
     Server = 2,    // s
 };
 
-class ConfigWriter {
-public:
-    ConfigWriter(const std::string& tableName, OutPutType type);
+// 一列（字段）的完整描述：表头四行按列合并后的结果
+struct FieldSchema {
+    std::string name;                                  // 第4行：字段名
+    std::string desc;                                  // 第1行：字段描述
+    OutPutGroupType type = OutPutGroupType::Invalid;   // 第2行：字段类型
+    OutPutType side = OutPutType::Invalid;             // 第3行：导出方式
 
-    void open(const std::vector<std::string>& keyNameList,
-        const std::vector<std::string>& descList,
-        const std::vector<std::string>& outputGroup,
-        const std::vector<std::string>& outputType);
+    bool isKey() const {
+        return type == OutPutGroupType::KeyNumber || type == OutPutGroupType::KeyString;
+    }
+    bool isNumericKey() const { return type == OutPutGroupType::KeyNumber; }
+    // 字段名已填写即表示该列参与导出（类型和导出方式在解析表头时已校验，非法会直接报错）
+    bool isConfigured() const {
+        return !name.empty();
+    }
+    // 该字段的导出方式是否覆盖目标端（cs 或与目标端一致）
+    bool isExportedTo(OutPutType target) const {
+        return side == OutPutType::All || side == target;
+    }
+};
 
-    inline bool isNone(const std::string& v) const { return v.empty(); };
-    std::string toNumString(const std::string& v, const std::string& field) const;
-    void writeLine(const std::vector<std::string>& lineValues);
-    // 生成单个lua表的文本，该表不导出时返回空串
-    std::string close();
+// 一张表的完整结构：字段描述 + 由字段推导出的 key/value 布局
+struct TableSchema {
+    std::string tableName;
+    std::vector<FieldSchema> fields;
+    std::vector<size_t> keyColumnIndices;     // 主键列下标，顺序即建表层级
+    std::optional<size_t> valueColumnIndex;   // value|nil 模式下的值列
+    std::string errorMsg;                     // parse 失败时的错误信息
 
-    bool canOutPutTable() const { return m_canOutPutTable; }
-
-private:
-    bool canDo(size_t colIndex) const;
-    bool canCheck(size_t index) const;
-    void initHead();
-    void checkHead();
-    std::string formatKeyValue(const std::vector<std::string>& lineValues, size_t colIndex) const;
-    std::string m_tableName;
-    OutPutType m_type;
-    bool m_canOutPutTable;
-    std::ostringstream m_fd;
-
-    std::vector<std::string> m_keyNameList;
-    std::vector<std::string> m_descList;
-    std::vector<OutPutGroupType> m_outputGroup;
-    std::vector<OutPutType> m_outputType;
-
-    // 多级主键树：每一级主键对应一层 Lua Table。
-    struct KeyNode {
-        std::vector<std::string> order; // 保持首次出现的顺序
-        std::map<std::string, KeyNode> children;
-        std::vector<std::vector<std::string>> rows; // 普通字段模式下仅叶子节点使用
-        std::optional<std::string> value;      // value|nil 模式下叶子节点的 Lua 表达式
-    };
-    KeyNode* getOrCreateNode(const std::vector<std::string>& keyValues, bool valueMode, const std::string& fullKey);
-    void writeNode(const KeyNode& node, size_t level, const std::string& indent);
-    struct KeyColumn {
-        size_t index;
-        OutPutGroupType type;
-    };
-    std::vector<KeyColumn> m_keyColumns;
-    std::vector<bool> m_isKeyColumn; // 按列缓存主键标记，避免逐行重复查找
-    KeyNode m_keyRoot;
-
-    // value|nil 模式：支持单级或多级 Key，最终一级 Key 直接映射到 Lua 值。
-    size_t m_valueColumnIndex = static_cast<size_t>(-1);
-    // 无主键时的数组行
-    std::vector<std::vector<std::string>> m_arrayRows;
+    bool isValueMode() const { return valueColumnIndex.has_value(); }
+    // 该列是否对目标端生效（字段名已填写且导出到该端）
+    bool fieldEnabled(size_t index, OutPutType side) const;
+    // 整张表能否导出到该端：任意一级主键或值列缺失都会破坏索引结构
+    bool exportsTo(OutPutType side) const;
+    // 解析表头四行并完成校验；配置非法时写入 errorMsg 并返回 false
+    bool parse(const std::vector<std::string>& descRow,
+        const std::vector<std::string>& typeRow,
+        const std::vector<std::string>& sideRow,
+        const std::vector<std::string>& nameRow);
 };
 
 // 一个lua表的名称与生成内容
@@ -108,8 +91,16 @@ public:
 
 private:
     std::string getTableName(const std::string& sheetName) const;
-    void analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tableName,
+    bool analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tableName,
         std::vector<LuaTableOutput>& clientTables, std::vector<LuaTableOutput>& serverTables);
+    // 把数据行渲染成一段 Lua 表文本并写入 text；主键路径冲突时写入 m_lastError 并返回 false
+    bool renderTable(const TableSchema& schema,
+        const std::vector<std::vector<std::string>>& rows,
+        OutPutType side, std::string& text);
+    void writeArrayTable(std::ostream& os, const TableSchema& schema, OutPutType side,
+        const std::vector<std::vector<std::string>>& rows) const;
+    bool writeKeyedTable(std::ostream& os, const TableSchema& schema, OutPutType side,
+        const std::vector<std::vector<std::string>>& rows);
 
     std::string m_lastError;
     std::string m_excelPath;

@@ -178,38 +178,38 @@ local ConditionConfig = {
 local ConstConfig = {
 	[1] = {
 		[1] = {
-			[23] = 4,
-			[34] = {{name = "文莱1", id=1332},{name = "文莱2", id=1333}},
-			[45] = 4,
+			["numaaa"] = 4,
+			["ertert"] = {{name = "文莱1", id=1332},{name = "文莱2", id=1333}},
+			["oioweirower"] = 4,
 		},
 		[2] = {
-			[1] = ConditonConfig[1],
-			[45] = 4.345345,
-			[56] = -3.345345,
+			["lsdjlfsjdf"] = ConditonConfig[1],
+			["lskdjflskf"] = 4.345345,
+			["jjkljkl"] = -3.345345,
 		},
 	},
 	[7] = {
 		[3] = {
-			[56] = 3,
-			[57] = 3,
-			[65] = 3,
+			["uiouiouio"] = 3,
+			["nbmbnm"] = 3,
+			["rtyrty"] = 3,
 		},
 	},
 	[10] = {
 		[10] = {
-			[66] = 3,
+			["ertert"] = 3,
 		},
 		[11] = {
-			[66] = 2,
+			["yuouio"] = 2,
 		},
 		[12] = {
-			[66] = 2,
+			["oipio"] = 2,
 		},
 		[13] = {
-			[66] = 2,
+			["oiooio"] = 2,
 		},
 		[14] = {
-			[66] = 2,
+			["rndvh"] = 2,
 		},
 	},
 }
