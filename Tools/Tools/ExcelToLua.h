@@ -81,7 +81,7 @@ struct LuaTableOutput {
 
 class ExcelToLua {
 public:
-    ExcelToLua();
+    ExcelToLua() = default;
 
     void SetSymbol(bool sendcmd);
 
@@ -103,7 +103,6 @@ private:
         const std::vector<std::vector<std::string>>& rows);
 
     std::string m_lastError;
-    std::string m_excelPath;
     bool m_sendCommand = false;
 };
 

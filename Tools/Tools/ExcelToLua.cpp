@@ -97,7 +97,7 @@ bool TableSchema::parse(const std::vector<std::string>& descRow,
             [](const std::string& value) { return !value.empty(); });
     };
     if (!hasAnyValue(descRow) || !hasAnyValue(typeRow) || !hasAnyValue(sideRow) || !hasAnyValue(nameRow)) {
-        errorMsg = "表头异常 请确定:\n第一行应为描述\n第二行应为字段类型\n第三行应为导出方式\n第四行应为字段名";
+        errorMsg = "表头异常 请确定: 第一行应为描述 第二行应为字段类型 第三行应为导出方式 第四行应为字段名";
         return false;
     }
 
@@ -112,13 +112,13 @@ bool TableSchema::parse(const std::vector<std::string>& descRow,
         if (!field.name.empty()) {
             if (!parseOutPutGroupType(rawType, field.type)) {
                 errorMsg = "第2行字段类型无法识别: " + rawType +
-                    "\n可用值: number, string, table, number|key, string|key, "
+                    "，可用值: number, string, table, number|key, string|key, "
                     "number|nil, string|nil, table|nil, value|nil, nil";
                 return false;
             }
             if (!parseOutPutType(rawSide, field.side)) {
                 errorMsg = "第3行导出方式无法识别: " + rawSide +
-                    "\n可用值: cs, c, s";
+                    "，可用值: cs, c, s";
                 return false;
             }
         }
@@ -139,22 +139,10 @@ bool TableSchema::parse(const std::vector<std::string>& descRow,
         }
     }
 
-    // |value 模式允许单级或多级 Key，但必须至少有一个 Key，且不能混用普通字段。
-    if (valueColumnIndex.has_value()) {
-        if (keyColumnIndices.empty()) {
-            errorMsg = "使用 |value 时必须至少配置一个主键列";
-            return false;
-        }
-        for (size_t index = 0; index < fields.size(); ++index) {
-            const FieldSchema& field = fields[index];
-            if (field.isKey() || field.type == OutPutGroupType::ValueOrNull) {
-                continue;
-            }
-            if (field.isConfigured()) {
-                errorMsg = "的 |value 模式不能同时配置普通导出字段: " + field.name;
-                return false;
-            }
-        }
+    // |value 模式允许单级或多级 Key，但必须至少有一个 Key；普通字段作为 value 指向的子表内容。
+    if (valueColumnIndex.has_value() && keyColumnIndices.empty()) {
+        errorMsg = "使用 |value 时必须至少配置一个主键列";
+        return false;
     }
 
     std::unordered_set<std::string> seenNames;
@@ -271,6 +259,15 @@ void writeFields(std::ostream& os, const std::vector<std::string>& fields, const
     }
 }
 
+// value 模式下普通字段有值时，普通字段直接生成内联子表
+std::string renderInlineTable(const std::vector<std::string>& fields) {
+    std::ostringstream os;
+    os << "{\n";
+    writeFields(os, fields, "\t");
+    os << "}";
+    return os.str();
+}
+
 void writeNode(std::ostream& os, const TableSchema& schema, const KeyNode& node,
     size_t level, const std::string& indent) {
     const bool valueMode = schema.isValueMode();
@@ -291,8 +288,21 @@ void writeNode(std::ostream& os, const TableSchema& schema, const KeyNode& node,
 
         if (valueMode) {
             if (child.value.has_value()) {
-                // Value 是原始 Lua 表达式，不添加引号或额外 Table。
-                os << indent << keyLiteral << " = " << *child.value << ",\n";
+                // Value 是原始 Lua 表达式，不添加引号或额外 Table；
+                // 普通字段生成的内联表需要按当前层级补缩进。
+                std::string value = *child.value;
+                if (value.size() > 2 && value[0] == '{' && value[1] == '\n') {
+                    std::string indented;
+                    indented.reserve(value.size() + indent.size() * 4);
+                    for (char c : value) {
+                        indented += c;
+                        if (c == '\n') {
+                            indented += indent;
+                        }
+                    }
+                    value = std::move(indented);
+                }
+                os << indent << keyLiteral << " = " << value << ",\n";
             }
             continue;
         }
@@ -371,8 +381,26 @@ bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, Ou
         if (valueMode) {
             std::string rawValue = *schema.valueColumnIndex < row.size()
                 ? row[*schema.valueColumnIndex] : "";
-            // value|nil：单元格内容作为 Lua 表达式原样导出；为空则跳过该行。
-            if (rawValue.empty()) {
+
+            // 普通字段：任意一个有值就忽略 value，普通字段直接内联在 value 所在位置。
+            std::vector<std::string> fields;
+            bool hasFieldValue = false;
+            for (size_t colIndex = 0; colIndex < schema.fields.size(); ++colIndex) {
+                if (schema.fields[colIndex].isKey() || colIndex == *schema.valueColumnIndex) {
+                    continue;
+                }
+                if (schema.fieldEnabled(colIndex, side) &&
+                    colIndex < row.size() && !row[colIndex].empty()) {
+                    hasFieldValue = true;
+                }
+                std::string field = formatField(schema, side, row, colIndex);
+                if (!field.empty()) {
+                    fields.push_back(std::move(field));
+                }
+            }
+
+            // 普通字段都没值时按原样式导出 value；value 为空则跳过该行。
+            if (!hasFieldValue && rawValue.empty()) {
                 continue;
             }
 
@@ -389,7 +417,13 @@ bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, Ou
                 m_lastError = schema.tableName + " Key-Value 模式出现重复或冲突的主键路径: " + fullKey;
                 return false;
             }
-            node->value = std::move(rawValue);
+
+            if (hasFieldValue) {
+                node->value = renderInlineTable(fields);
+            }
+            else {
+                node->value = std::move(rawValue);
+            }
             continue;
         }
 
@@ -439,9 +473,6 @@ bool ExcelToLua::renderTable(const TableSchema& schema,
     fd << "}\n";
     text = fd.str();
     return true;
-}
-
-ExcelToLua::ExcelToLua() {
 }
 
 void ExcelToLua::SetSymbol(bool sendcmd) {
@@ -554,11 +585,10 @@ static bool writeLuaTables(const std::string& filePath, const std::vector<LuaTab
         text += "\n";
     }
 
-    text += "return {\n";
-    for (const auto& table : tables) {
-        text += "\t" + table.name + " = " + table.name + ",\n";
+    // 约定 Excel 中第一张表为根表（倒序导出后位于最后），脚本直接 return 根表。
+    if (!tables.empty()) {
+        text += "return " + tables.back().name + "\n";
     }
-    text += "}\n";
 
     // 内容统一从 UTF-8 转成 GB2312(GBK) 后写入
     std::string gbkText = Utf8ToGbk(text);
@@ -592,7 +622,9 @@ bool ExcelToLua::Convert(const std::string& excelPath, const std::string& output
         std::vector<LuaTableOutput> serverTables;
         std::set<std::string> tableNames;
 
-        for (const auto& sheetName : sheetNames) {
+        // 导出顺序与 Excel 中表顺序相反：最前面的表放到脚本最后面。
+        for (auto sheetIt = sheetNames.rbegin(); sheetIt != sheetNames.rend(); ++sheetIt) {
+            const auto& sheetName = *sheetIt;
             std::string tableName = getTableName(sheetName);
             if (tableName.empty()) {
                 continue;
