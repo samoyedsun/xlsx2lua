@@ -82,8 +82,11 @@ bool TableSchema::exportsTo(OutPutType side) const {
         }
     }
 
-    if (valueColumnIndex.has_value() && !fieldEnabled(*valueColumnIndex, side)) {
-        return false;
+    // 任意一列 value|nil 未导出时，该端无法完整还原索引结构
+    for (size_t index : valueColumnIndices) {
+        if (!fieldEnabled(index, side)) {
+            return false;
+        }
     }
     return true;
 }
@@ -131,16 +134,12 @@ bool TableSchema::parse(const std::vector<std::string>& descRow,
             keyColumnIndices.push_back(index);
         }
         else if (field.type == OutPutGroupType::ValueOrNull) {
-            if (valueColumnIndex.has_value()) {
-                errorMsg = "只能配置一个 |value 列";
-                return false;
-            }
-            valueColumnIndex = index;
+            valueColumnIndices.push_back(index);
         }
     }
 
     // |value 模式允许单级或多级 Key，但必须至少有一个 Key；普通字段作为 value 指向的子表内容。
-    if (valueColumnIndex.has_value() && keyColumnIndices.empty()) {
+    if (!valueColumnIndices.empty() && keyColumnIndices.empty()) {
         errorMsg = "使用 |value 时必须至少配置一个主键列";
         return false;
     }
@@ -190,7 +189,8 @@ static std::string formatField(const TableSchema& schema, OutPutType side,
     if (value.empty()) {
         if (valueType == OutPutGroupType::NumberOrNull ||
             valueType == OutPutGroupType::StringOrNull ||
-            valueType == OutPutGroupType::TableOrNull) {
+            valueType == OutPutGroupType::TableOrNull ||
+            valueType == OutPutGroupType::ValueOrNull) {
             return "";
         }
         if (valueType == OutPutGroupType::Number ||
@@ -229,10 +229,16 @@ namespace {
 
 // 多级主键树：每一级主键对应一层 Lua Table。
 struct KeyNode {
+    // value|nil 模式下叶子节点的一行内容
+    struct ValueEntry {
+        std::vector<std::string> fields;   // 子表成员（含 value 列），已格式化好的 Lua 字段
+        std::string bareValue;             // 非空表示该行直接输出这个裸值
+    };
+
     std::vector<std::string> order; // 保持首次出现的顺序
     std::map<std::string, KeyNode> children;
     std::vector<std::vector<std::string>> rows; // 普通字段模式下仅叶子节点使用
-    std::optional<std::string> value;      // value|nil 模式下叶子节点的 Lua 表达式
+    std::vector<ValueEntry> values;   // value|nil 模式下叶子节点的内容，多条时形成列表
 };
 
 // checkNode 用于在向下创建层级前校验当前节点，返回 false 表示路径冲突，此时整体返回 nullptr。
@@ -259,11 +265,27 @@ void writeFields(std::ostream& os, const std::vector<std::string>& fields, const
     }
 }
 
-// value 模式下普通字段有值时，普通字段直接生成内联子表
-std::string renderInlineTable(const std::vector<std::string>& fields) {
+// 把多行文本的每一行补上缩进，用于把内联表或原始表达式嵌进当前层级
+static std::string indentLines(const std::string& text, const std::string& indent) {
+    std::string result;
+    result.reserve(text.size() + indent.size() * 4);
+    for (char c : text) {
+        result += c;
+        if (c == '\n') {
+            result += indent;
+        }
+    }
+    return result;
+}
+
+// value 模式下单个 key 路径的一行内容：能确定裸值时直接输出，否则生成由各字段组成的子表。
+static std::string renderValueEntry(const TableSchema& schema, const KeyNode::ValueEntry& entry) {
+    if (!entry.bareValue.empty()) {
+        return entry.bareValue;
+    }
     std::ostringstream os;
     os << "{\n";
-    writeFields(os, fields, "\t");
+    writeFields(os, entry.fields, "\t");
     os << "}";
     return os.str();
 }
@@ -287,22 +309,18 @@ void writeNode(std::ostream& os, const TableSchema& schema, const KeyNode& node,
         }
 
         if (valueMode) {
-            if (child.value.has_value()) {
-                // Value 是原始 Lua 表达式，不添加引号或额外 Table；
-                // 普通字段生成的内联表需要按当前层级补缩进。
-                std::string value = *child.value;
-                if (value.size() > 2 && value[0] == '{' && value[1] == '\n') {
-                    std::string indented;
-                    indented.reserve(value.size() + indent.size() * 4);
-                    for (char c : value) {
-                        indented += c;
-                        if (c == '\n') {
-                            indented += indent;
-                        }
-                    }
-                    value = std::move(indented);
+            // 同一 key 路径唯一时直接对应一个值/子表，多行时自动形成列表。
+            if (child.values.size() == 1) {
+                os << indent << keyLiteral << " = "
+                    << indentLines(renderValueEntry(schema, child.values.front()), indent) << ",\n";
+            }
+            else if (!child.values.empty()) {
+                os << indent << keyLiteral << " = {\n";
+                for (const auto& entry : child.values) {
+                    os << indent << "\t"
+                        << indentLines(renderValueEntry(schema, entry), indent + "\t") << ",\n";
                 }
-                os << indent << keyLiteral << " = " << value << ",\n";
+                os << indent << "},\n";
             }
             continue;
         }
@@ -379,51 +397,53 @@ bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, Ou
         }
 
         if (valueMode) {
-            std::string rawValue = *schema.valueColumnIndex < row.size()
-                ? row[*schema.valueColumnIndex] : "";
-
-            // 普通字段：任意一个有值就忽略 value，普通字段直接内联在 value 所在位置。
-            std::vector<std::string> fields;
-            bool hasFieldValue = false;
+            // value 列与普通字段统一用 formatField 生成子表成员，只有一列 value 有值且普通字段都为空时输出裸值。
+            KeyNode::ValueEntry entry;
+            size_t filledValueCount = 0;
+            size_t filledFieldCount = 0;
+            std::string bareValue;
             for (size_t colIndex = 0; colIndex < schema.fields.size(); ++colIndex) {
-                if (schema.fields[colIndex].isKey() || colIndex == *schema.valueColumnIndex) {
+                if (schema.fields[colIndex].isKey()) {
                     continue;
                 }
-                if (schema.fieldEnabled(colIndex, side) &&
-                    colIndex < row.size() && !row[colIndex].empty()) {
-                    hasFieldValue = true;
-                }
                 std::string field = formatField(schema, side, row, colIndex);
-                if (!field.empty()) {
-                    fields.push_back(std::move(field));
+                if (field.empty()) {
+                    continue;
+                }
+                entry.fields.push_back(std::move(field));
+                if (schema.fields[colIndex].type == OutPutGroupType::ValueOrNull) {
+                    ++filledValueCount;
+                    bareValue = colIndex < row.size() ? row[colIndex] : "";
+                }
+                else {
+                    ++filledFieldCount;
                 }
             }
 
-            // 普通字段都没值时按原样式导出 value；value 为空则跳过该行。
-            if (!hasFieldValue && rawValue.empty()) {
+            // 所有 value 列和普通字段都没有内容时该行不导出。
+            if (entry.fields.empty()) {
                 continue;
+            }
+            if (filledValueCount == 1 && filledFieldCount == 0) {
+                entry.bareValue = std::move(bareValue);
             }
 
             KeyNode* node = getOrCreateNode(root, keyValues, [](const KeyNode& parent) {
-                // Key-Value 模式下父节点不能已经是叶子值。
-                return !parent.value.has_value();
+                // 父节点不能已经是叶子内容。
+                return parent.values.empty();
             });
             if (node == nullptr) {
                 m_lastError = schema.tableName + " Key-Value 模式出现冲突的主键路径: " + fullKey;
                 return false;
             }
-            // 同一路径不能重复赋值，也不能同时作为其他路径的父节点。
-            if (node->value.has_value() || !node->children.empty()) {
-                m_lastError = schema.tableName + " Key-Value 模式出现重复或冲突的主键路径: " + fullKey;
+            // 同一路径不能既作为叶子内容又作为其他路径的父节点。
+            if (!node->children.empty()) {
+                m_lastError = schema.tableName + " Key-Value 模式出现冲突的主键路径: " + fullKey;
                 return false;
             }
 
-            if (hasFieldValue) {
-                node->value = renderInlineTable(fields);
-            }
-            else {
-                node->value = std::move(rawValue);
-            }
+            // key 唯一时对应一个值/子表，重复出现时自动形成列表。
+            node->values.push_back(std::move(entry));
             continue;
         }
 
@@ -505,8 +525,12 @@ static void ensureDir(const std::string& path) {
 bool ExcelToLua::analyzeExcel(OpenXLSX::XLWorksheet& ws, const std::string& tableName,
     std::vector<LuaTableOutput>& clientTables, std::vector<LuaTableOutput>& serverTables) {
     size_t nrows = ws.rowCount();
-    if (nrows <= 4) {
+    if (nrows < 4) {
         m_lastError = tableName + " 表头不足4行，至少需要描述、字段类型、导出方式、字段名四行";
+        return false;
+    }
+    if (nrows == 4) {
+        m_lastError = tableName + " 只有表头没有数据行，请在表头下方补充数据";
         return false;
     }
 

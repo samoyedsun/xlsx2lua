@@ -1,4 +1,4 @@
--- ConstConfig   key:常量类型  type:事件类型  subType:事件子类型  value:条件参数  field1:子表字段1  field2:子表字段2 
+-- ConstConfig   key:常量类型  type:事件类型  subType:事件子类型  value1:单值  value2:单值  field1:子表字段1  field2:子表字段2 
 local ConstConfig = {
 	[1] = {
 		[1] = {
@@ -14,23 +14,43 @@ local ConstConfig = {
 	},
 	[7] = {
 		[3] = {
-			["uiouiouio"] = 3,
-			["nbmbnm"] = 3,
-			["rtyrty"] = 3,
+			["uiouiouio"] = {
+				value1 = 3,
+				value2 = 345345,
+				field1 = 34,
+			},
+			["nbmbnm"] = {
+				value1 = 3,
+				value2 = 567567,
+			},
+			["rtyrty"] = {
+				field1 = 34,
+				field2 = [[法宝进阶]],
+			},
 		},
 	},
 	[10] = {
 		[1] = {
 			["ertert"] = {
+				value1 = "哈哈哈，绝了",
 				field1 = 34,
 				field2 = [[法宝进阶]],
 			},
-			["yuouio"] = 2,
-			["oipio"] = 2,
+			["yuouio"] = [[哈哈啊哈666]],
 		},
 		[2] = {
-			["oiooio"] = 2,
-			["rndvh"] = 2,
+			["oipio"] = {
+				{
+					value1 = 3,
+					value2 = 345345,
+					field1 = 34,
+				},
+				{
+					value1 = 3,
+					value2 = 567567,
+				},
+				2,
+			},
 		},
 	},
 }

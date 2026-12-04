@@ -58,10 +58,10 @@ struct TableSchema {
     std::string tableName;
     std::vector<FieldSchema> fields;
     std::vector<size_t> keyColumnIndices;     // 主键列下标，顺序即建表层级
-    std::optional<size_t> valueColumnIndex;   // value|nil 模式下的值列
+    std::vector<size_t> valueColumnIndices;   // value|nil 值列，可配置多列
     std::string errorMsg;                     // parse 失败时的错误信息
 
-    bool isValueMode() const { return valueColumnIndex.has_value(); }
+    bool isValueMode() const { return !valueColumnIndices.empty(); }
     // 该列是否对目标端生效（字段名已填写且导出到该端）
     bool fieldEnabled(size_t index, OutPutType side) const;
     // 整张表能否导出到该端：任意一级主键或值列缺失都会破坏索引结构

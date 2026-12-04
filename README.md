@@ -74,11 +74,13 @@
 
 当一个表需要以「多级 key → 任意 Lua 值」的形式导出时，使用 `value|nil`：
 
-- 一个 sheet 只能有一列 `value|nil`，且必须至少配置一列 key（`number|key` 或 `string|key`）。
-- 可以同时配置普通导出字段：某一行的普通字段有值时忽略 `value`，普通字段直接生成内联表放在 `value` 的位置；该行所有普通字段都没值时，按原样导出 `value`。
-- 支持一级或多级 key：最后一级 key 直接映射到单元格内容，多级 key 会逐层嵌套，不会额外包一层 `{}`。
-- 单元格内容原样作为 Lua 表达式导出，不做类型判断；内容为空则该行不导出，任意一级 key 为空该行也不导出。
-- 相同的 key 路径不能重复，否则导出报错。
+- 可以配置一列或多列 `value|nil`，且必须至少配置一列 key（`number|key` 或 `string|key`）。
+- 某一行只有一列 `value` 有值且普通字段都没值时，直接输出该裸值（多列 value 时也适用）。
+- 其他情况一律生成子表：各 `value` 列按字段名作为成员，某些列为空则不写该成员；普通字段也作为普通成员。
+- 支持一级或多级 key：最后一级 key 直接映射到一个值或子表，多级 key 会逐层嵌套，不会额外包一层 `{}`。
+- 单元格内容原样作为 Lua 表达式导出，不做类型判断；所有 `value` 列和普通字段都为空则该行不导出，任意一级 key 为空该行也不导出。
+- 同一个 key 路径只出现一行时，该 key 直接对应一个值/子表；出现多行时自动形成列表，每行按顺序作为列表元素。
+- 同一路径不能既作为叶子内容又作为其他路径的父节点，否则导出报错。
 
 示例（`key`、`type`、`subType` 三列 key，加一列 `value`）：
 
@@ -99,23 +101,57 @@
 }
 ```
 
-同时配置普通字段时，普通字段有值的行会忽略 `value`，直接内联生成表：
+同时配置普通字段时，普通字段有值的行会生成子表，`value` 以字段名作为子表成员；重复的 key 自动形成列表：
 
 | key | value | name | level |
 | --- | --- | --- | --- |
 | `number\|key` | `value\|nil` | `string\|nil` | `number\|nil` |
-| 1 | （忽略） | 宝剑 | 3 |
+| 1 | 9 | 宝剑 | 3 |
 | 2 | 4 | | |
+| 3 | 1 | | |
+| 3 | 2 | | |
 
 导出结果：
 
 ```lua
 local ConstConfig = {
 	[1] = {
+		value = 9,
 		name = [[宝剑]],
 		level = 3,
 	},
 	[2] = 4,
+	[3] = {
+		1,
+		2,
+	},
+}
+```
+
+配置多列 `value|nil` 时，只有一列有值的行仍输出裸值，其余行生成子表：
+
+| key | intValue | strValue | name |
+| --- | --- | --- | --- |
+| `string\|key` | `value\|nil` | `value\|nil` | `string\|nil` |
+| a | 1 | | |
+| b | | `{{id=1}}` | |
+| c | 3 | 4 | |
+| d | 5 | | 宝剑 |
+
+导出结果：
+
+```lua
+local ConstConfig = {
+	["a"] = 1,
+	["b"] = {{id=1}},
+	["c"] = {
+		intValue = 3,
+		strValue = 4,
+	},
+	["d"] = {
+		intValue = 5,
+		name = [[宝剑]],
+	},
 }
 ```
 
@@ -132,4 +168,36 @@ Tools/                  Tools.exe 的 C++ 源码（Tools.sln）
 
 ## 编译
 
-用 Visual Studio 2022 打开 `Tools/Tools.sln`，按 Release x64 编译。依赖 `$(SVR_Header_2D)\sdk\OpenXLSX-0.5.1` 和 `$(SVR_Header_2D)\sdk\boost_1_79_0`（用于 `boost::nowide` 处理 UTF-8 路径）。
+用 Visual Studio 2022 打开 `Tools/Tools.sln`，按 Release x64 编译。依赖 `$(SVR_Header_2D)\sdk\OpenXLSX-0.5.1` 和 `$(SVR_Header_2D)\sdk\boost_1_79_0`（用于 `boost::nowide` 处理 UTF-8 路径）。两个库的编译方式见下文。
+
+### OpenXLSX 0.5.1
+
+下载 `https://github.com/troldal/OpenXLSX/archive/refs/tags/v0.5.1.zip`，解压后执行：
+
+```bat
+cd OpenXLSX-0.5.1
+mkdir build
+cd build
+cmake -S ../ -B ./ -G "Visual Studio 17 2022" -A x64 -DCMAKE_INSTALL_PREFIX="E:\install" -DCMAKE_BUILD_TYPE=Release
+cmake --build . --config Release
+cmake --install .
+```
+
+首次配置会自动从 GitHub 拉取 pugixml、nowide 等依赖，需要能访问网络并使用 Git。
+
+### nowide 11.3.1
+
+下载 `https://github.com/boostorg/nowide/archive/refs/tags/v11.3.1.zip`，解压后执行：
+
+```bat
+cd nowide-11.3.1
+mkdir build
+cd build
+cmake -S ../ -B ./ -G "Visual Studio 17 2022" -A x64 -DCMAKE_INSTALL_PREFIX="E:\install" -DCMAKE_BUILD_TYPE=Release -DBOOST_ROOT="%SVR_Header_2D%\sdk\boost_1_79_0" -DBUILD_TESTING=OFF
+cmake --build . --config Release
+cmake --install .
+```
+
+- 该 tag 是带 Boost 目录结构的版本，编译需要 Boost 头文件（`boost/config.hpp`），用 `-DBOOST_ROOT` 指向 `$(SVR_Header_2D)\sdk\boost_1_79_0`。
+- 默认 `BUILD_TESTING=ON` 会额外编译依赖 Boost filesystem/system 的测试，加 `-DBUILD_TESTING=OFF` 可跳过。
+- 安装结果为头文件 `E:\install\include\boost\nowide` 和静态库 `E:\install\lib\boost_nowide.lib`。
