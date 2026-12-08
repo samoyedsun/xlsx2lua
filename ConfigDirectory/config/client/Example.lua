@@ -1,8 +1,44 @@
+-- ArrayDemo   group:分组编号  name:名称  value:数值 
+local ArrayDemo = {
+	[1] = {
+		["apple"] = {
+			10,
+			20,
+		},
+		["banana"] = {
+			5,
+		},
+	},
+	[2] = {
+		["cherry"] = {
+			7,
+		},
+	},
+	[3] = {
+		100,
+		200,
+	},
+}
+
 -- ConstConfig   key:常量类型  type:事件类型  subType:事件子类型  value1:单值  value2:单值  field1:子表字段1  field2:子表字段2 
 local ConstConfig = {
 	[1] = {
-		[1] = {
-			["numaaa"] = 4,
+		[21] = 4,
+		[23] = {
+			45,
+			34,
+		},
+		[24] = {
+			["lsdjlfsjdf"] = {
+				value1 = 3,
+				value2 = 345345,
+				field1 = 34,
+			},
+			["lskdjflskf"] = 4.345345,
+		},
+		[11] = {
+			["asdkfhas"] = {
+			},
 			["ertert"] = {{name = "文莱1", id=1332},{name = "文莱2", id=1333}},
 			["oioweirower"] = 4,
 		},
@@ -49,7 +85,10 @@ local ConstConfig = {
 					value1 = 3,
 					value2 = 567567,
 				},
-				2,
+				23,
+				24,
+				56,
+				78,
 			},
 		},
 	},
@@ -238,6 +277,7 @@ local Root = {
 	["TaskConfig"] = TaskConfig,
 	["ConditionConfig"] = ConditionConfig,
 	["ConstConfig"] = ConstConfig,
+	["ArrayDemo"] = ArrayDemo,
 }
 
 return Root

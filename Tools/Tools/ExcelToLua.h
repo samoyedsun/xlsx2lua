@@ -22,7 +22,6 @@ enum class OutPutGroupType {
     NumberOrNull,
     StringOrNull,
     TableOrNull,
-    ValueOrNull,
 };
 
 enum class OutPutType {
@@ -38,6 +37,8 @@ struct FieldSchema {
     std::string desc;                                  // 第1行：字段描述
     OutPutGroupType type = OutPutGroupType::Invalid;   // 第2行：字段类型
     OutPutType side = OutPutType::Invalid;             // 第3行：导出方式
+    bool arrayKey = false;                             // 类型带 |arr：该表叶子值固定输出数组（仅最后一级 key 有效）
+    bool objectValue = false;                          // 类型带 |obj：叶子行固定按字段名生成子表（仅最后一级 key 有效）
 
     bool isKey() const {
         return type == OutPutGroupType::KeyNumber || type == OutPutGroupType::KeyString;
@@ -58,14 +59,19 @@ struct TableSchema {
     std::string tableName;
     std::vector<FieldSchema> fields;
     std::vector<size_t> keyColumnIndices;     // 主键列下标，顺序即建表层级
-    std::vector<size_t> valueColumnIndices;   // value|nil 值列，可配置多列
     std::string errorMsg;                     // parse 失败时的错误信息
 
-    bool isValueMode() const { return !valueColumnIndices.empty(); }
     // 该列是否对目标端生效（字段名已填写且导出到该端）
     bool fieldEnabled(size_t index, OutPutType side) const;
-    // 整张表能否导出到该端：任意一级主键或值列缺失都会破坏索引结构
+    // 整张表能否导出到该端：任意一级主键缺失都会破坏索引结构
     bool exportsTo(OutPutType side) const;
+    // 最后一级 key 声明的叶子渲染形态
+    bool leafArray() const {
+        return !keyColumnIndices.empty() && fields[keyColumnIndices.back()].arrayKey;
+    }
+    bool leafObject() const {
+        return !keyColumnIndices.empty() && fields[keyColumnIndices.back()].objectValue;
+    }
     // 解析表头四行并完成校验；配置非法时写入 errorMsg 并返回 false
     bool parse(const std::vector<std::string>& descRow,
         const std::vector<std::string>& typeRow,
