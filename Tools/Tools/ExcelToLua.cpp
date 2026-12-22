@@ -14,39 +14,20 @@
 namespace fs = std::filesystem;
 
 // 返回 false 表示未填写或无法识别
-// 允许在类型末尾追加 |arr（叶子行组固定输出数组）或 |obj（叶子行固定按字段名生成子表），可叠加
-static bool parseOutPutGroupType(const std::string& raw, OutPutGroupType& out,
-    bool& arrayKey, bool& objectValue) {
-    static const std::string arrSuffix = "|arr";
-    static const std::string objSuffix = "|obj";
-    std::string value = raw;
-    arrayKey = false;
-    objectValue = false;
-    while (true) {
-        if (value.size() > arrSuffix.size() &&
-            value.compare(value.size() - arrSuffix.size(), arrSuffix.size(), arrSuffix) == 0) {
-            value.resize(value.size() - arrSuffix.size());
-            arrayKey = true;
-            continue;
-        }
-        if (value.size() > objSuffix.size() &&
-            value.compare(value.size() - objSuffix.size(), objSuffix.size(), objSuffix) == 0) {
-            value.resize(value.size() - objSuffix.size());
-            objectValue = true;
-            continue;
-        }
-        break;
-    }
+static bool parseOutPutGroupType(const std::string& raw, OutPutGroupType& out) {
+    const std::string& value = raw;
 
     if (value == "number") { out = OutPutGroupType::Number; return true; }
     if (value == "string") { out = OutPutGroupType::String; return true; }
     if (value == "table") { out = OutPutGroupType::Table; return true; }
     if (value == "number|key") { out = OutPutGroupType::KeyNumber; return true; }
     if (value == "string|key") { out = OutPutGroupType::KeyString; return true; }
+    if (value == "string|barekey") { out = OutPutGroupType::BareKeyString; return true; }
     if (value == "number|nil") { out = OutPutGroupType::NumberOrNull; return true; }
     if (value == "string|nil") { out = OutPutGroupType::StringOrNull; return true; }
     if (value == "table|nil") { out = OutPutGroupType::TableOrNull; return true; }
     if (value == "native") { out = OutPutGroupType::Native; return true; }
+    if (value == "native|bareval") { out = OutPutGroupType::NativeBareValue; return true; }
 
     return false;
 }
@@ -127,18 +108,12 @@ bool TableSchema::parse(const std::vector<std::string>& descRow,
         const std::string& rawSide = index < sideRow.size() ? sideRow[index] : "";
         // 未填字段名的列不导出，也无需校验类型和导出方式
         if (!field.name.empty()) {
-            bool arrayKey = false;
-            bool objectValue = false;
-            if (!parseOutPutGroupType(rawType, field.type, arrayKey, objectValue)) {
+            if (!parseOutPutGroupType(rawType, field.type)) {
                 errorMsg = "第2行字段类型无法识别: " + rawType +
-                    "，可用值: number, string, table, number|key, string|key, "
-                    "number|key|arr, string|key|arr, number|key|obj, string|key|obj, "
-                    "number|key|arr|obj, string|key|arr|obj, "
-                    "number|nil, string|nil, table|nil, native";
+                    "，可用值: number, string, table, number|key, string|key, string|barekey, "
+                    "number|nil, string|nil, table|nil, native, native|bareval";
                 return false;
             }
-            field.arrayKey = arrayKey;
-            field.objectValue = objectValue;
             if (!parseOutPutType(rawSide, field.side)) {
                 errorMsg = "第3行导出方式无法识别: " + rawSide +
                     "，可用值: cs, c, s";
@@ -152,24 +127,6 @@ bool TableSchema::parse(const std::vector<std::string>& descRow,
         const FieldSchema& field = fields[index];
         if (field.isKey()) {
             keyColumnIndices.push_back(index);
-        }
-    }
-
-    // |arr / |obj 声明的是叶子行组的输出形态，必须且只能落在最后一级 key 上
-    for (size_t index = 0; index < fields.size(); ++index) {
-        const FieldSchema& field = fields[index];
-        if (!field.arrayKey && !field.objectValue) {
-            continue;
-        }
-        const std::string flag = field.arrayKey && field.objectValue
-            ? "|arr|obj" : (field.arrayKey ? "|arr" : "|obj");
-        if (!field.isKey()) {
-            errorMsg = "字段 " + field.name + " 使用了 " + flag + "，但 " + flag + " 只能用在 key 列上";
-            return false;
-        }
-        if (index != keyColumnIndices.back()) {
-            errorMsg = "字段 " + field.name + " 使用了 " + flag + "，但 " + flag + " 只能用在最后一级 key 上";
-            return false;
         }
     }
 
@@ -221,12 +178,14 @@ static std::string formatValue(const TableSchema& schema, OutPutType side,
         case OutPutGroupType::StringOrNull:
         case OutPutGroupType::TableOrNull:
         case OutPutGroupType::Native:
+        case OutPutGroupType::NativeBareValue:
             return "";
         case OutPutGroupType::Number:
         case OutPutGroupType::KeyNumber:
             return "0";
         case OutPutGroupType::String:
         case OutPutGroupType::KeyString:
+        case OutPutGroupType::BareKeyString:
             return "[[]]";
         case OutPutGroupType::Table:
             return "{}";
@@ -242,6 +201,7 @@ static std::string formatValue(const TableSchema& schema, OutPutType side,
     }
     else if (valueType == OutPutGroupType::String ||
         valueType == OutPutGroupType::KeyString ||
+        valueType == OutPutGroupType::BareKeyString ||
         valueType == OutPutGroupType::StringOrNull) {
         return "[[" + value + "]]";
     }
@@ -266,12 +226,14 @@ struct KeyNode {
     // 叶子节点的一行内容
     struct ValueEntry {
         std::vector<std::string> fields;   // 子表成员，已格式化好的 Lua 字段
-        std::string bareValue;             // 非空表示该行直接输出这个裸值
+        bool isBare = false;               // 该行是否降级为裸值
+        std::string bareValue;             // 降级后的裸值
     };
 
     std::vector<std::string> order; // 保持首次出现的顺序
     std::map<std::string, KeyNode> children;
-    std::vector<ValueEntry> rows;     // 叶子节点的行内容，多条时形成列表
+    ValueEntry value;               // 叶子节点的行内容
+    bool hasValue = false;          // 是否已经写入过叶子行
 };
 
 // checkNode 用于在向下创建层级前校验当前节点，返回 false 表示路径冲突，此时整体返回 nullptr。
@@ -311,9 +273,9 @@ static std::string indentLines(const std::string& text, const std::string& inden
     return result;
 }
 
-// 单个 key 路径的一行内容：能确定裸值时直接输出，否则生成由各字段组成的子表。
+// 单个 key 路径的一行内容：通常是各字段组成的子表，native|bareval 独占一行时降级为裸值。
 static std::string renderValueEntry(const KeyNode::ValueEntry& entry) {
-    if (!entry.bareValue.empty()) {
+    if (entry.isBare) {
         return entry.bareValue;
     }
     std::ostringstream os;
@@ -323,13 +285,12 @@ static std::string renderValueEntry(const KeyNode::ValueEntry& entry) {
     return os.str();
 }
 
-// 收集一行中所有非主键字段；只有一个字段有值时该值即整行内容，记录为裸值。
-// 声明了 |obj 的表在写节点时才决定是否使用裸值，因此这里仍完整收集。
+// 收集一行中所有非主键字段；仅当唯一的源单元格有值的字段是 native|bareval 时降级为裸值。
 static KeyNode::ValueEntry buildValueEntry(const TableSchema& schema, OutPutType side,
     const std::vector<std::string>& row) {
     KeyNode::ValueEntry entry;
-    size_t filledCount = 0;
-    size_t soleColIndex = 0;
+    size_t sourceValueCount = 0;
+    size_t soleColumn = 0;
     for (size_t colIndex = 0; colIndex < schema.fields.size(); ++colIndex) {
         if (schema.fields[colIndex].isKey()) {
             continue;
@@ -339,12 +300,18 @@ static KeyNode::ValueEntry buildValueEntry(const TableSchema& schema, OutPutType
             continue;
         }
         entry.fields.push_back(std::move(field));
-        ++filledCount;
-        soleColIndex = colIndex;
+        // 只按源单元格是否填写判断，空单元格产生的 0/"" 等默认值不参与降级判断
+        if (colIndex < row.size() && !row[colIndex].empty()) {
+            if (sourceValueCount == 0) {
+                soleColumn = colIndex;
+            }
+            ++sourceValueCount;
+        }
     }
-    // |obj 表示叶子行固定按字段名生成子表，即使只有一个字段也不降级为裸值。
-    if (filledCount == 1 && !schema.leafObject()) {
-        entry.bareValue = formatValue(schema, side, row, soleColIndex);
+    if (sourceValueCount == 1 &&
+        schema.fields[soleColumn].type == OutPutGroupType::NativeBareValue) {
+        entry.isBare = true;
+        entry.bareValue = formatValue(schema, side, row, soleColumn);
     }
     return entry;
 }
@@ -352,14 +319,13 @@ static KeyNode::ValueEntry buildValueEntry(const TableSchema& schema, OutPutType
 void writeNode(std::ostream& os, const TableSchema& schema, const KeyNode& node,
     size_t level, const std::string& indent) {
     const bool numericKey = schema.fields[schema.keyColumnIndices[level]].isNumericKey();
-    // |arr 声明在所有叶子行组上生效，向上归属到父层的行同样固定为数组。
-    const bool forceArray = schema.leafArray();
+    const bool bareKey = schema.fields[schema.keyColumnIndices[level]].isBareKey();
 
     for (const auto& keyValue : node.order) {
         const auto& child = node.children.at(keyValue);
         const std::string keyLiteral = numericKey
             ? "[" + keyValue + "]"
-            : "[\"" + keyValue + "\"]";
+            : (bareKey ? keyValue : "[\"" + keyValue + "\"]");
 
         // 深层主键留空时值会向上归属，叶子可能出现在任意层级，因此按节点实际内容判断。
         if (!child.children.empty()) {
@@ -369,26 +335,13 @@ void writeNode(std::ostream& os, const TableSchema& schema, const KeyNode& node,
             continue;
         }
 
-        // 只有一个非主键字段有值时输出裸值；声明了 |arr 时始终输出数组。
-        if (child.rows.size() == 1 && !forceArray) {
-            const auto& entry = child.rows.front();
-            if (!entry.bareValue.empty()) {
-                os << indent << keyLiteral << " = " << entry.bareValue << ",\n";
-            }
-            else {
-                os << indent << keyLiteral << " = {\n";
-                writeFields(os, entry.fields, indent + "\t");
-                os << indent << "},\n";
-            }
+        if (child.value.isBare) {
+            os << indent << keyLiteral << " = " << child.value.bareValue << ",\n";
             continue;
         }
 
         os << indent << keyLiteral << " = {\n";
-        // 同一组完整主键出现多行时，沿用原来的数组合并行为。
-        for (const auto& entry : child.rows) {
-            os << indent << "\t"
-                << indentLines(renderValueEntry(entry), indent + "\t") << ",\n";
-        }
+        writeFields(os, child.value.fields, indent + "\t");
         os << indent << "},\n";
     }
 }
@@ -403,7 +356,7 @@ void ExcelToLua::writeArrayTable(std::ostream& os, const TableSchema& schema, Ou
             continue;
         }
 
-        // 唯一有值的字段直接作为数组元素，否则生成子表。
+        // 每行生成由各字段组成的子表
         KeyNode::ValueEntry entry = buildValueEntry(schema, side, row);
         os << "\t" << indentLines(renderValueEntry(entry), "\t") << ",\n";
     }
@@ -412,6 +365,9 @@ void ExcelToLua::writeArrayTable(std::ostream& os, const TableSchema& schema, Ou
 bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, OutPutType side,
     const std::vector<std::vector<std::string>>& rows) {
     KeyNode root;
+    // 每一层最近一次出现的主键值及其所属上级 key，空值只允许在同一个上级 key 下继承
+    std::vector<std::string> lastKeyValues(schema.keyColumnIndices.size());
+    std::vector<std::string> lastKeyParents(schema.keyColumnIndices.size());
 
     for (size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
         const std::vector<std::string>& row = rows[rowIndex];
@@ -419,47 +375,54 @@ bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, Ou
         std::vector<std::string> keyValues;
         keyValues.reserve(schema.keyColumnIndices.size());
         std::string fullKey;
-        bool skipRow = false;
         for (size_t level = 0; level < schema.keyColumnIndices.size(); ++level) {
             const size_t keyIndex = schema.keyColumnIndices[level];
             const std::string rawKey = keyIndex < row.size() ? row[keyIndex] : "";
+            std::string keyValue;
             if (rawKey.empty()) {
-                // 第一层主键为空时整行不导出
-                if (level == 0) {
-                    skipRow = true;
-                    break;
+                // 只在同一个上级 key 下继承，避免跨分组串值
+                if (lastKeyParents[level] == fullKey && !lastKeyValues[level].empty()) {
+                    keyValue = lastKeyValues[level];
                 }
-
-                // 深层主键留空时值向上归属，此时更深的 key 不能再有值，否则归属层级不明确
-                for (size_t deeper = level + 1; deeper < schema.keyColumnIndices.size(); ++deeper) {
-                    const size_t deeperIndex = schema.keyColumnIndices[deeper];
-                    if (deeperIndex < row.size() && !row[deeperIndex].empty()) {
+                else {
+                    // 第一层没有可继承值，无法确定挂载位置
+                    if (level == 0) {
                         m_lastError = schema.tableName + " 第" + std::to_string(rowIndex + 5) +
-                            "行主键断层: " + schema.fields[keyIndex].name + " 为空但 " +
-                            schema.fields[deeperIndex].name + " 有值";
+                            "行第一层主键为空，上方没有可继承的主键值";
                         return false;
                     }
-                }
-                break;
-            }
 
-            const std::string keyValue = schema.fields[keyIndex].isNumericKey()
-                ? toNumString(schema.tableName, rawKey, "主键") : rawKey;
+                    // 该层从未出现过非空主键，按原规则把值向上归属到最近一级非空主键
+                    for (size_t deeper = level + 1; deeper < schema.keyColumnIndices.size(); ++deeper) {
+                        const size_t deeperIndex = schema.keyColumnIndices[deeper];
+                        if (deeperIndex < row.size() && !row[deeperIndex].empty()) {
+                            m_lastError = schema.tableName + " 第" + std::to_string(rowIndex + 5) +
+                                "行主键断层: " + schema.fields[keyIndex].name + " 为空但 " +
+                                schema.fields[deeperIndex].name + " 有值";
+                            return false;
+                        }
+                    }
+                    break;
+                }
+            }
+            else {
+                keyValue = schema.fields[keyIndex].isNumericKey()
+                    ? toNumString(schema.tableName, rawKey, "主键") : rawKey;
+                lastKeyValues[level] = keyValue;
+                lastKeyParents[level] = fullKey;
+            }
             keyValues.push_back(keyValue);
             if (!fullKey.empty()) {
                 fullKey += " -> ";
             }
             fullKey += keyValue;
         }
-        if (skipRow) {
-            continue;
-        }
 
         // Key 列只负责索引，不重复写入叶子字段。
         KeyNode::ValueEntry entry = buildValueEntry(schema, side, row);
         KeyNode* node = getOrCreateNode(root, keyValues, [](const KeyNode& parent) {
             // 父节点不能已经是叶子行。
-            return parent.rows.empty();
+            return !parent.hasValue;
         });
         if (node == nullptr) {
             m_lastError = schema.tableName + " 第" + std::to_string(rowIndex + 5) +
@@ -472,7 +435,13 @@ bool ExcelToLua::writeKeyedTable(std::ostream& os, const TableSchema& schema, Ou
                 "行主键冲突: 路径 " + fullKey + " 已经有下级内容，该行不能再直接存值";
             return false;
         }
-        node->rows.push_back(std::move(entry));
+        if (node->hasValue) {
+            m_lastError = schema.tableName + " 第" + std::to_string(rowIndex + 5) +
+                "行主键重复: 路径 " + fullKey + " 已经存在";
+            return false;
+        }
+        node->value = std::move(entry);
+        node->hasValue = true;
     }
 
     writeNode(os, schema, root, 0, "\t");

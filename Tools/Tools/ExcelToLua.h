@@ -18,7 +18,9 @@ enum class OutPutGroupType {
     Table,
     KeyNumber,
     KeyString,
+    BareKeyString,
     Native,
+    NativeBareValue,
     NumberOrNull,
     StringOrNull,
     TableOrNull,
@@ -37,13 +39,13 @@ struct FieldSchema {
     std::string desc;                                  // 第1行：字段描述
     OutPutGroupType type = OutPutGroupType::Invalid;   // 第2行：字段类型
     OutPutType side = OutPutType::Invalid;             // 第3行：导出方式
-    bool arrayKey = false;                             // 类型带 |arr：该表叶子值固定输出数组（仅最后一级 key 有效）
-    bool objectValue = false;                          // 类型带 |obj：叶子行固定按字段名生成子表（仅最后一级 key 有效）
 
     bool isKey() const {
-        return type == OutPutGroupType::KeyNumber || type == OutPutGroupType::KeyString;
+        return type == OutPutGroupType::KeyNumber || type == OutPutGroupType::KeyString ||
+            type == OutPutGroupType::BareKeyString;
     }
     bool isNumericKey() const { return type == OutPutGroupType::KeyNumber; }
+    bool isBareKey() const { return type == OutPutGroupType::BareKeyString; }
     // 字段名已填写即表示该列参与导出（类型和导出方式在解析表头时已校验，非法会直接报错）
     bool isConfigured() const {
         return !name.empty();
@@ -65,13 +67,6 @@ struct TableSchema {
     bool fieldEnabled(size_t index, OutPutType side) const;
     // 整张表能否导出到该端：任意一级主键缺失都会破坏索引结构
     bool exportsTo(OutPutType side) const;
-    // 最后一级 key 声明的叶子渲染形态
-    bool leafArray() const {
-        return !keyColumnIndices.empty() && fields[keyColumnIndices.back()].arrayKey;
-    }
-    bool leafObject() const {
-        return !keyColumnIndices.empty() && fields[keyColumnIndices.back()].objectValue;
-    }
     // 解析表头四行并完成校验；配置非法时写入 errorMsg 并返回 false
     bool parse(const std::vector<std::string>& descRow,
         const std::vector<std::string>& typeRow,

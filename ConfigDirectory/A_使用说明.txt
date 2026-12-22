@@ -1,6 +1,6 @@
 配置格式要求:
 第一行必须是描述行
-第二行必须是字段类型 支持(number,string,table,number|key,string|key,number|key|arr,string|key|arr,number|key|obj,string|key|obj,number|nil,string|nil,table|nil,native)
+第二行必须是字段类型 支持(number,string,table,number|key,string|key,number|nil,string|nil,table|nil,native)
 第三行必须是导出方式 支持(cs,c,s)
 第四行必须是字段名(若不填则当前列都不会导出)
 
@@ -14,14 +14,12 @@ s-只导出服务端配置
 number-数字(若不填则默认0)
 string-字符串(若不填则默认"")
 table-表(若不填则默认{})
-number|key-数字key(第一层不填则整行不导出，更深层不填则该行值归属到上一级key；若某层key为空而更深的key有值会报错)
-string|key-字符串key(第一层不填则整行不导出，更深层不填则该行值归属到上一级key；若某层key为空而更深的key有值会报错)
-number|key|arr-数字key(该key下的行组固定输出数组，单行也是数组)
-string|key|arr-字符串key(同上)
-number|key|obj-数字key(该key下的行固定按字段名生成子表，单字段也不输出裸值)
-string|key|obj-字符串key(同上)
+number|key-数字key(任意一层不填则继承同一上级key下该层最近一次出现的主键值；没有可继承值时向上归属到上一级key，若更深的key有值会报错；第一层不能为空)
+string|key-字符串key(同上；第一层不能为空)
+string|barekey-字符串key(同上；导出为裸键 banana = {...}，值需为合法Lua标识符)
 number|nil-数字(若不填则字段不导出)
 string|nil-字符串(若不填则字段不导出)
 table|nil-表(若不填则字段不导出)
 native-不识别导出(填什么导出什么 不填则字段不导出)
-一行只有一个非主键字段有值时直接输出该字段的裸值，多个字段有值时生成子表；最后一级key的类型带|obj则始终生成子表。
+native|bareval-不识别导出(当前行只有这一列源单元格有值时将table降级为该裸值；空单元格的number/string默认值不参与判断，需自行保证Lua语法正确)
+每个叶子行都按字段名生成子表；主键路径必须唯一，同一key出现多行会报错并提示行号。

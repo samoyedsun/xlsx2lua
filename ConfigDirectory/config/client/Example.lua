@@ -1,32 +1,55 @@
--- ArrayDemo   group:分组编号  name:名称  value:数值 
+-- ArrayDemo   group:分组编号  name:名称  type:名称  value:数值 
 local ArrayDemo = {
 	[1] = {
-		["apple"] = {
-			10,
-			20,
+		orange = {
+			value = 456,
 		},
-		["banana"] = {
-			5,
+		apple = {
+			["a"] = {
+				value = 10,
+			},
+			["b"] = {
+				value = 20,
+			},
+		},
+		banana = {
+			["a"] = {
+				value = 5,
+			},
 		},
 	},
 	[2] = {
-		["cherry"] = {
-			7,
+		a = {
+			value = 7,
 		},
 	},
 	[3] = {
-		100,
-		200,
+		aaa = {
+			["a"] = {
+				value = 100,
+			},
+		},
+		apple = {
+			["b"] = {
+				value = 200,
+			},
+		},
 	},
 }
 
 -- ConstConfig   key:常量类型  type:事件类型  subType:事件子类型  value1:单值  value2:单值  field1:子表字段1  field2:子表字段2 
 local ConstConfig = {
 	[1] = {
-		[21] = 4,
+		[21] = {
+			value1 = 4,
+		},
 		[23] = {
-			45,
-			34,
+			["a"] = {
+				value1 = 45,
+			},
+			["b"] = {
+				value1 = 34,
+			},
 		},
 		[24] = {
 			["lsdjlfsjdf"] = {
@@ -34,18 +57,30 @@ local ConstConfig = {
 				value2 = 345345,
 				field1 = 34,
 			},
-			["lskdjflskf"] = 4.345345,
+			["lskdjflskf"] = {
+				value1 = 4.345345,
+			},
 		},
 		[11] = {
 			["asdkfhas"] = {
 			},
-			["ertert"] = {{name = "文莱1", id=1332},{name = "文莱2", id=1333}},
-			["oioweirower"] = 4,
+			["ertert"] = {
+				value1 = {{name = "文莱1", id=1332},{name = "文莱2", id=1333}},
+			},
+			["oioweirower"] = {
+				value1 = 4,
+			},
 		},
 		[2] = {
-			["lsdjlfsjdf"] = ConditonConfig[1],
-			["lskdjflskf"] = 4.345345,
-			["jjkljkl"] = -3.345345,
+			["lsdjlfsjdf"] = {
+				value1 = ConditonConfig[1],
+			},
+			["lskdjflskf"] = {
+				value1 = 4.345345,
+			},
+			["jjkljkl"] = {
+				value1 = -3.345345,
+			},
 		},
 	},
 	[7] = {
@@ -72,23 +107,33 @@ local ConstConfig = {
 				field1 = 34,
 				field2 = [[法宝进阶]],
 			},
-			["yuouio"] = [[哈哈啊哈666]],
+			["yuouio"] = {
+				value2 = [[哈哈啊哈666]],
+			},
 		},
 		[2] = {
-			["oipio"] = {
-				{
-					value1 = 3,
-					value2 = 345345,
-					field1 = 34,
-				},
-				{
-					value1 = 3,
-					value2 = 567567,
-				},
-				23,
-				24,
-				56,
-				78,
+			["oipio1"] = {
+				value1 = 3,
+				value2 = 345345,
+				field1 = 34,
+			},
+			["oipio2"] = {
+				value1 = 3,
+				value2 = 567567,
+			},
+		},
+		[3] = {
+			["oipio1"] = {
+				value1 = 23,
+			},
+			["oipio2"] = {
+				value1 = 24,
+			},
+			["oipio3"] = {
+				value1 = 56,
+			},
+			["oipio4"] = {
+				value1 = 78,
 			},
 		},
 	},
@@ -98,80 +143,70 @@ local ConstConfig = {
 local ConditionConfig = {
 	[1] = {
 		[1] = {
-			{
-				param = 4,
-				desc = [[aa你好]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = 8,
-				desc = [[12啊哈哈]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
+			param = 4,
+			desc = [[aa你好]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
 		},
 		[2] = {
-			{
-			},
-			{
-				param = 4.34535,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = -3.34535,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
+			param = 8,
+			desc = [[12啊哈哈]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
+		},
+		[3] = {
+		},
+		[4] = {
+			param = 4.34535,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
+		},
+		[5] = {
+			param = -3.34535,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
 		},
 	},
 	[7] = {
-		[3] = {
-			{
-				param = 3,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = 3,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = 3,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
+		[1] = {
+			param = 3,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
 		},
+		[2] = {
+			param = 3,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
+		},
+	},
+	[8] = {
+		param = 3,
+		desc = [[真是666]],
+		rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
 	},
 	[10] = {
 		[1] = {
-			{
-				param = 3,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = 2,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
+			param = 3,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
 		},
 		[2] = {
-			{
-				param = 2,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = 2,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
-			{
-				param = 2,
-				desc = [[真是666]],
-				rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
-			},
+			param = 2,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
+		},
+		[3] = {
+			param = 2,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
+		},
+		[4] = {
+			param = 2,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
+		},
+		[5] = {
+			param = 2,
+			desc = [[真是666]],
+			rewards = {{itemId=11,amount=2},{itemId=20,amount=2}},
 		},
 	},
 }
@@ -270,14 +305,17 @@ local TaskConfig = {
 	},
 }
 
--- Root   key:键  value:值 
+-- Root   key:键  value:值  kind:类别 
 local Root = {
-	["openLevel"] = 30,
-	["openOpd"] = 8,
-	["TaskConfig"] = TaskConfig,
-	["ConditionConfig"] = ConditionConfig,
-	["ConstConfig"] = ConstConfig,
-	["ArrayDemo"] = ArrayDemo,
+	openLevel = 30,
+	openOpd = 8,
+	TaskConfig = TaskConfig,
+	ConditionConfig = {
+		value = ConditionConfig,
+		kind = 1,
+	},
+	ConstConfig = ConstConfig,
+	ArrayDemo = ArrayDemo,
 }
 
 return Root
